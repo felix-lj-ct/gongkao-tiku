@@ -1138,6 +1138,63 @@ const GhSync = {
     };
   },
 
+  snapshotFingerprint(snap) {
+    if (!snap || typeof snap !== 'object') return '';
+    return JSON.stringify({
+      wrong: snap.wrong || {},
+      star: snap.star || {},
+      log: Array.isArray(snap.log) ? snap.log : [],
+      paper: snap.paper || {},
+      paperHistory: Array.isArray(snap.paperHistory) ? snap.paperHistory : [],
+      drillHistory: Array.isArray(snap.drillHistory) ? snap.drillHistory : [],
+      prefs: snap.prefs || {},
+      deleted: snap.deleted || {},
+    });
+  },
+
+  shouldRedrawAfterSilentPull() {
+    const curPath = (location.hash.slice(1) || '/home').split('?')[0];
+    if (curPath === '/run' || curPath === '/drill') return false;
+    return curPath === '/home'
+      || curPath === '/papers'
+      || curPath === '/wrong'
+      || curPath === '/star'
+      || curPath === '/stats'
+      || curPath === '/kp'
+      || curPath === '/account'
+      || /^\/paper\/\d+$/.test(curPath);
+  },
+
+  async silentStartupPull() {
+    if (!this.canAutoSync()) return { ok: false, skipped: true, silent: true };
+    if (this.busy) return { ok: false, skipped: true, busy: true, silent: true };
+    this.busy = true;
+    try {
+      const t = this.parseTarget();
+      if (!t.ok) return { ok: false, skipped: true, silent: true };
+      const rf = await this.fetchRemoteFile(t);
+      if (!rf.ok || !rf.exists || !rf.data) {
+        return { ok: false, skipped: true, silent: true, status: rf.exists === false ? 404 : 0 };
+      }
+      const before = this.localSnapshot();
+      const merged = this.computeMerged(rf.data);
+      const safety = validateMergeSafety(rf.data, merged);
+      if (!safety.ok) return { ok: false, skipped: true, silent: true };
+      const changed = this.snapshotFingerprint(before) !== this.snapshotFingerprint(merged);
+      if (changed) this.applySnapshotToLocal(merged);
+      this.save({ lastSyncAt: Date.now(), lastAction: 'auto-pull', verified: true });
+      syncNav();
+      if (changed && this.shouldRedrawAfterSilentPull()) {
+        nav();
+      }
+      return { ok: true, changed, silent: true };
+    } catch (e) {
+      return { ok: false, skipped: true, silent: true };
+    } finally {
+      this.busy = false;
+    }
+  },
+
   exportJson() {
     const snap = this.localSnapshot();
     const blob = new Blob([JSON.stringify(snap, null, 2)], { type: 'application/json' });
@@ -1195,6 +1252,558 @@ function startRun(kind, title, locs, opt = {}) {
   saveRun(); location.hash = '#/run';
 }
 
+/* ---------------- iPad 页面直接画布 + 白纸草稿 ---------------- */
+const Scratchpad = {
+  COLORS: [
+    { key: 'black', hex: '#1c2333', label: '黑' },
+    { key: 'red', hex: '#d93025', label: '红' },
+    { key: 'blue', hex: '#2563eb', label: '蓝' },
+  ],
+  WIDTHS: { thin: 1.8, med: 3.4 },
+  MAX_HISTORY: 40,
+
+  // 会话内存存储：按 qid 独立保存笔迹，不写入 localStorage 或云同步 JSON
+  store: new Map(), // qid -> { strokes: [], history: [] }
+
+  // 工具状态（跨题保持）
+  expanded: false,
+  paperMode: 'transparent', // 'transparent' | 'translucent' | 'white'
+  inputMode: 'pen',         // 'pen' (仅 Pencil 直写) | 'all' (手+笔/鼠标)
+  drawActive: true,         // inputMode === 'all' 时生效：true=书写, false=点选
+  tool: 'pen',              // 'pen' | 'eraser'
+  color: '#1c2333',
+  widthKey: 'thin',         // 'thin' | 'med'
+  hidden: false,
+  barPos: null,             // { left, top }
+
+  // 当前挂载上下文
+  host: null,
+  bgEl: null,
+  canvas: null,
+  ctx: null,
+  barEl: null,
+  qid: null,
+  dpr: 1,
+  ro: null,
+  activePointerId: null,
+  drawingStroke: null,
+  erasedInGesture: false,
+  _bound: null,
+
+  getRecord(qid) {
+    const key = String(qid);
+    let rec = this.store.get(key);
+    if (!rec) {
+      rec = { strokes: [], history: [] };
+      this.store.set(key, rec);
+    }
+    return rec;
+  },
+
+  pushHistory(rec) {
+    rec.history.push(rec.strokes.map(s => ({
+      color: s.color,
+      width: s.width,
+      isPen: s.isPen,
+      points: s.points.map(p => ({ x: p.x, y: p.y, p: p.p })),
+    })));
+    if (rec.history.length > this.MAX_HISTORY) rec.history.shift();
+  },
+
+  mount(host, qid) {
+    if (!host || qid == null) return;
+    this.unmountHost();
+    this.host = host;
+    this.qid = String(qid);
+    host.classList.add('sp-host');
+
+    const bg = document.createElement('div');
+    bg.className = 'sp-bg';
+    const canvas = document.createElement('canvas');
+    canvas.className = 'sp-canvas';
+    host.appendChild(bg);
+    host.appendChild(canvas);
+
+    this.bgEl = bg;
+    this.canvas = canvas;
+    this.ctx = canvas.getContext('2d');
+
+    this._bound = {
+      hostDown: e => this.onPointerDown(e),
+      winMove: e => this.onPointerMove(e),
+      winUp: e => this.onPointerUp(e),
+      winResize: () => this.syncCanvasSize(),
+      stylusTouch: e => {
+        if (this.hidden) return;
+        const touches = e.touches || e.changedTouches;
+        if (!touches) return;
+        for (let i = 0; i < touches.length; i++) {
+          if (touches[i] && touches[i].touchType === 'stylus') {
+            e.preventDefault();
+            return;
+          }
+        }
+      },
+      hostClick: e => {
+        if (this._suppressClickUntil && Date.now() < this._suppressClickUntil) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      },
+    };
+    host.addEventListener('pointerdown', this._bound.hostDown, true);
+    host.addEventListener('touchstart', this._bound.stylusTouch, { passive: false });
+    host.addEventListener('touchmove', this._bound.stylusTouch, { passive: false });
+    host.addEventListener('click', this._bound.hostClick, true);
+    window.addEventListener('pointermove', this._bound.winMove, { passive: false });
+    window.addEventListener('pointerup', this._bound.winUp);
+    window.addEventListener('pointercancel', this._bound.winUp);
+    window.addEventListener('resize', this._bound.winResize);
+
+    if (typeof ResizeObserver !== 'undefined') {
+      this.ro = new ResizeObserver(() => this.syncCanvasSize());
+      this.ro.observe(host);
+    }
+
+    this.ensureBar();
+    this.applyLayerState();
+    this.syncCanvasSize();
+    this.renderBar();
+  },
+
+  unmountHost() {
+    this.activePointerId = null;
+    this.drawingStroke = null;
+    this.erasedInGesture = false;
+    if (this.ro) { try { this.ro.disconnect(); } catch (e) {} this.ro = null; }
+    if (this._bound) {
+      if (this.host) {
+        this.host.removeEventListener('pointerdown', this._bound.hostDown, true);
+        this.host.removeEventListener('touchstart', this._bound.stylusTouch);
+        this.host.removeEventListener('touchmove', this._bound.stylusTouch);
+        this.host.removeEventListener('click', this._bound.hostClick, true);
+      }
+      window.removeEventListener('pointermove', this._bound.winMove);
+      window.removeEventListener('pointerup', this._bound.winUp);
+      window.removeEventListener('pointercancel', this._bound.winUp);
+      window.removeEventListener('resize', this._bound.winResize);
+      this._bound = null;
+    }
+    if (this.host) {
+      this.host.classList.remove('sp-host', 'sp-paper-translucent', 'sp-paper-white', 'sp-drawing');
+    }
+    if (this.bgEl && this.bgEl.parentNode) this.bgEl.parentNode.removeChild(this.bgEl);
+    if (this.canvas && this.canvas.parentNode) this.canvas.parentNode.removeChild(this.canvas);
+    this.host = null;
+    this.bgEl = null;
+    this.canvas = null;
+    this.ctx = null;
+    this.qid = null;
+  },
+
+  unmount() {
+    this.unmountHost();
+    if (this.barEl && this.barEl.parentNode) this.barEl.parentNode.removeChild(this.barEl);
+    this.barEl = null;
+  },
+
+  applyLayerState() {
+    if (!this.host || !this.bgEl || !this.canvas) return;
+    this.bgEl.dataset.paper = this.paperMode;
+    this.bgEl.classList.toggle('sp-hidden', this.hidden);
+    this.canvas.classList.toggle('sp-hidden', this.hidden);
+    this.host.classList.toggle('sp-paper-translucent', !this.hidden && this.paperMode === 'translucent');
+    this.host.classList.toggle('sp-paper-white', !this.hidden && this.paperMode === 'white');
+    const allDrawing = !this.hidden && this.inputMode === 'all' && this.drawActive;
+    this.canvas.classList.toggle('sp-active', allDrawing);
+    this.canvas.classList.toggle('sp-eraser', allDrawing && this.tool === 'eraser');
+  },
+
+  syncCanvasSize() {
+    if (!this.host || !this.canvas || !this.ctx) return;
+    const rect = this.host.getBoundingClientRect();
+    const w = Math.max(1, Math.round(rect.width || this.host.clientWidth || 1));
+    const h = Math.max(1, Math.round(rect.height || this.host.clientHeight || 1));
+    const dpr = Math.min(window.devicePixelRatio || 1, 3);
+    const pw = Math.round(w * dpr);
+    const ph = Math.round(h * dpr);
+    if (this.canvas.width !== pw || this.canvas.height !== ph || this.dpr !== dpr) {
+      this.dpr = dpr;
+      this.canvas.width = pw;
+      this.canvas.height = ph;
+    }
+    this.redraw();
+  },
+
+  canDrawEvent(e) {
+    if (this.hidden || !this.host || !this.canvas) return false;
+    if (e.button != null && e.button !== 0 && e.pointerType === 'mouse') return false;
+    if (this.inputMode === 'pen') {
+      return e.pointerType === 'pen';
+    }
+    return this.drawActive;
+  },
+
+  pointFromEvent(e) {
+    const rect = this.host.getBoundingClientRect();
+    const rawP = typeof e.pressure === 'number' && e.pressure > 0 ? e.pressure : 0.5;
+    return {
+      x: e.clientX - rect.left,
+      y: e.clientY - rect.top,
+      p: Math.max(0.1, Math.min(1, rawP)),
+    };
+  },
+
+  onPointerDown(e) {
+    if (!this.canDrawEvent(e)) return;
+    if (this.activePointerId != null) return;
+    e.preventDefault();
+    e.stopPropagation();
+    this.activePointerId = e.pointerId != null ? e.pointerId : 1;
+    this.host.classList.add('sp-drawing');
+    if (e.pointerType === 'pen') this._suppressClickUntil = Date.now() + 400;
+    try {
+      if (this.canvas.setPointerCapture && e.pointerId != null) {
+        this.canvas.setPointerCapture(e.pointerId);
+      }
+    } catch (err) {}
+
+    const pt = this.pointFromEvent(e);
+    if (this.tool === 'eraser') {
+      this.erasedInGesture = false;
+      this.eraseAt(pt);
+      return;
+    }
+    const baseW = this.WIDTHS[this.widthKey] || this.WIDTHS.thin;
+    this.drawingStroke = {
+      color: this.color,
+      width: baseW,
+      isPen: e.pointerType === 'pen',
+      points: [pt],
+    };
+    this.redraw();
+  },
+
+  onPointerMove(e) {
+    if (this.activePointerId == null) return;
+    const pid = e.pointerId != null ? e.pointerId : 1;
+    if (pid !== this.activePointerId) return;
+    e.preventDefault();
+    const pt = this.pointFromEvent(e);
+    if (this.tool === 'eraser') {
+      this.eraseAt(pt);
+      return;
+    }
+    if (!this.drawingStroke) return;
+    const pts = this.drawingStroke.points;
+    const last = pts[pts.length - 1];
+    const dx = pt.x - last.x, dy = pt.y - last.y;
+    if (dx * dx + dy * dy < 1.5) return;
+    pts.push(pt);
+    this.redraw();
+  },
+
+  onPointerUp(e) {
+    if (this.activePointerId == null) return;
+    const pid = e.pointerId != null ? e.pointerId : 1;
+    if (pid !== this.activePointerId) return;
+    this.activePointerId = null;
+    if (this.host) this.host.classList.remove('sp-drawing');
+    if (e.pointerType === 'pen') this._suppressClickUntil = Date.now() + 260;
+    try {
+      if (this.canvas && this.canvas.releasePointerCapture && e.pointerId != null) {
+        this.canvas.releasePointerCapture(e.pointerId);
+      }
+    } catch (err) {}
+
+    if (this.drawingStroke && this.qid != null) {
+      const rec = this.getRecord(this.qid);
+      this.pushHistory(rec);
+      rec.strokes.push(this.drawingStroke);
+      this.drawingStroke = null;
+      this.redraw();
+      this.renderBar();
+    } else if (this.erasedInGesture) {
+      this.erasedInGesture = false;
+      this.renderBar();
+    }
+  },
+
+  distToSegment(pt, a, b) {
+    const vx = b.x - a.x, vy = b.y - a.y;
+    const wx = pt.x - a.x, wy = pt.y - a.y;
+    const c1 = vx * wx + vy * wy;
+    if (c1 <= 0) return Math.hypot(pt.x - a.x, pt.y - a.y);
+    const c2 = vx * vx + vy * vy;
+    if (c2 <= c1) return Math.hypot(pt.x - b.x, pt.y - b.y);
+    const t = c1 / c2;
+    return Math.hypot(pt.x - (a.x + t * vx), pt.y - (a.y + t * vy));
+  },
+
+  eraseAt(pt) {
+    if (this.qid == null) return;
+    const rec = this.getRecord(this.qid);
+    const radius = 16;
+    const hitIdx = [];
+    rec.strokes.forEach((s, idx) => {
+      const pts = s.points || [];
+      if (!pts.length) return;
+      if (pts.length === 1) {
+        if (Math.hypot(pt.x - pts[0].x, pt.y - pts[0].y) <= radius + (s.width || 2)) hitIdx.push(idx);
+        return;
+      }
+      for (let i = 1; i < pts.length; i++) {
+        if (this.distToSegment(pt, pts[i - 1], pts[i]) <= radius + (s.width || 2) * 0.6) {
+          hitIdx.push(idx);
+          break;
+        }
+      }
+    });
+    if (!hitIdx.length) return;
+    if (!this.erasedInGesture) {
+      this.pushHistory(rec);
+      this.erasedInGesture = true;
+    }
+    const hitSet = new Set(hitIdx);
+    rec.strokes = rec.strokes.filter((_, idx) => !hitSet.has(idx));
+    this.redraw();
+  },
+
+  strokeWidthAt(stroke, p) {
+    const base = stroke.width || 2;
+    if (!stroke.isPen) return base;
+    const pr = typeof p === 'number' ? p : 0.5;
+    return Math.max(0.8, base * (0.65 + 0.7 * pr));
+  },
+
+  drawStroke(ctx, stroke) {
+    const pts = stroke.points;
+    if (!pts || !pts.length) return;
+    ctx.strokeStyle = stroke.color || '#1c2333';
+    ctx.fillStyle = stroke.color || '#1c2333';
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    if (pts.length === 1) {
+      const r = this.strokeWidthAt(stroke, pts[0].p) * 0.55;
+      ctx.beginPath();
+      ctx.arc(pts[0].x, pts[0].y, r, 0, Math.PI * 2);
+      ctx.fill();
+      return;
+    }
+    if (!stroke.isPen) {
+      ctx.lineWidth = stroke.width || 2;
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x, pts[0].y);
+      for (let i = 1; i < pts.length - 1; i++) {
+        const mx = (pts[i].x + pts[i + 1].x) * 0.5;
+        const my = (pts[i].y + pts[i + 1].y) * 0.5;
+        ctx.quadraticCurveTo(pts[i].x, pts[i].y, mx, my);
+      }
+      const last = pts[pts.length - 1];
+      ctx.lineTo(last.x, last.y);
+      ctx.stroke();
+      return;
+    }
+    // Apple Pencil 压感分段贝塞尔平滑插值
+    let prevMidX = pts[0].x, prevMidY = pts[0].y;
+    for (let i = 1; i < pts.length; i++) {
+      const p0 = pts[i - 1], p1 = pts[i];
+      const midX = i === pts.length - 1 ? p1.x : (p0.x + p1.x) * 0.5;
+      const midY = i === pts.length - 1 ? p1.y : (p0.y + p1.y) * 0.5;
+      ctx.beginPath();
+      ctx.lineWidth = this.strokeWidthAt(stroke, (p0.p + p1.p) * 0.5);
+      ctx.moveTo(prevMidX, prevMidY);
+      ctx.quadraticCurveTo(p0.x, p0.y, midX, midY);
+      ctx.stroke();
+      prevMidX = midX;
+      prevMidY = midY;
+    }
+  },
+
+  redraw() {
+    if (!this.ctx || !this.canvas) return;
+    const ctx = this.ctx;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    if (this.qid == null) return;
+    const rec = this.getRecord(this.qid);
+    for (const s of rec.strokes) this.drawStroke(ctx, s);
+    if (this.drawingStroke) this.drawStroke(ctx, this.drawingStroke);
+  },
+
+  undo() {
+    if (this.qid == null) return;
+    const rec = this.getRecord(this.qid);
+    if (!rec.history.length) return;
+    rec.strokes = rec.history.pop();
+    this.redraw();
+    this.renderBar();
+  },
+
+  clearCurrent() {
+    if (this.qid == null) return;
+    const rec = this.getRecord(this.qid);
+    if (!rec.strokes.length) return;
+    this.pushHistory(rec);
+    rec.strokes = [];
+    this.redraw();
+    this.renderBar();
+  },
+
+  setPaperMode(mode) {
+    if (!['transparent', 'translucent', 'white'].includes(mode)) return;
+    this.paperMode = mode;
+    if (this.hidden) this.hidden = false;
+    this.applyLayerState();
+    this.syncCanvasSize();
+    this.renderBar();
+  },
+
+  setInputMode(mode) {
+    if (mode !== 'pen' && mode !== 'all') return;
+    this.inputMode = mode;
+    if (mode === 'all') this.drawActive = true;
+    this.applyLayerState();
+    this.renderBar();
+  },
+
+  ensureBar() {
+    if (this.barEl && document.body.contains(this.barEl)) return;
+    const bar = document.createElement('div');
+    bar.id = 'spBar';
+    bar.className = 'sp-bar';
+    document.body.appendChild(bar);
+    this.barEl = bar;
+    if (this.barPos) {
+      bar.style.left = this.barPos.left + 'px';
+      bar.style.top = this.barPos.top + 'px';
+      bar.style.right = 'auto';
+      bar.style.bottom = 'auto';
+    }
+  },
+
+  bindDrag(handle) {
+    if (!handle || !this.barEl) return;
+    handle.addEventListener('pointerdown', e => {
+      e.preventDefault();
+      e.stopPropagation();
+      const bar = this.barEl;
+      const rect = bar.getBoundingClientRect();
+      const startX = e.clientX, startY = e.clientY;
+      const origL = rect.left, origT = rect.top;
+      bar.classList.add('sp-dragging');
+      const onMove = mv => {
+        mv.preventDefault();
+        const maxL = Math.max(8, window.innerWidth - bar.offsetWidth - 8);
+        const maxT = Math.max(8, window.innerHeight - bar.offsetHeight - 8);
+        const left = Math.max(8, Math.min(maxL, origL + (mv.clientX - startX)));
+        const top = Math.max(8, Math.min(maxT, origT + (mv.clientY - startY)));
+        this.barPos = { left, top };
+        bar.style.left = left + 'px';
+        bar.style.top = top + 'px';
+        bar.style.right = 'auto';
+        bar.style.bottom = 'auto';
+      };
+      const onUp = () => {
+        bar.classList.remove('sp-dragging');
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
+      };
+      window.addEventListener('pointermove', onMove, { passive: false });
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
+    });
+  },
+
+  renderBar() {
+    if (!this.barEl) return;
+    const rec = this.qid != null ? this.getRecord(this.qid) : { strokes: [], history: [] };
+    const hasStrokes = rec.strokes.length > 0;
+    const canUndo = rec.history.length > 0;
+    const hasActiveState = hasStrokes || this.paperMode !== 'transparent' || (this.inputMode === 'all' && this.drawActive);
+
+    if (!this.expanded) {
+      const modeLbl = this.paperMode === 'white' ? '白纸' : (this.paperMode === 'translucent' ? '半透' : '草稿纸');
+      this.barEl.innerHTML = `<button type="button" class="sp-fab ${hasActiveState ? 'has-state' : ''}" id="spOpen" title="展开草稿工具条">✎ ${modeLbl}<span class="sp-dot"></span></button>`;
+      const openBtn = $('#spOpen', this.barEl);
+      if (openBtn) {
+        openBtn.onclick = () => { this.expanded = true; this.renderBar(); };
+      }
+      return;
+    }
+
+    this.barEl.innerHTML = `<div class="sp-pill">
+      <span class="sp-handle" id="spDrag" title="拖动位置">⋮⋮</span>
+      <div class="sp-seg" role="group" aria-label="画布底色">
+        <button type="button" class="sp-btn ${this.paperMode === 'transparent' ? 'on' : ''}" data-paper="transparent">原题</button>
+        <button type="button" class="sp-btn ${this.paperMode === 'translucent' ? 'on' : ''}" data-paper="translucent">半透</button>
+        <button type="button" class="sp-btn ${this.paperMode === 'white' ? 'on' : ''}" data-paper="white">白纸</button>
+      </div>
+      <span class="sp-sep"></span>
+      <div class="sp-colors" role="group" aria-label="画笔颜色">
+        ${this.COLORS.map(c => `<button type="button" class="sp-color ${this.tool === 'pen' && this.color === c.hex ? 'on' : ''}" data-color="${c.hex}" title="${c.label}色" style="background:${c.hex}"></button>`).join('')}
+      </div>
+      <div class="sp-seg" role="group" aria-label="笔迹粗细">
+        <button type="button" class="sp-btn ${this.tool === 'pen' && this.widthKey === 'thin' ? 'on' : ''}" data-width="thin">细</button>
+        <button type="button" class="sp-btn ${this.tool === 'pen' && this.widthKey === 'med' ? 'on' : ''}" data-width="med">中</button>
+      </div>
+      <button type="button" class="sp-btn ${this.tool === 'eraser' ? 'on' : ''}" id="spEraser">橡皮</button>
+      <button type="button" class="sp-btn" id="spUndo" ${canUndo ? '' : 'disabled'}>撤销</button>
+      <button type="button" class="sp-btn" id="spClear" ${hasStrokes ? '' : 'disabled'}>清空</button>
+      <button type="button" class="sp-btn ${this.hidden ? 'warn-on' : ''}" id="spHide" title="${this.hidden ? '显示笔迹与草稿' : '临时隐藏笔迹看原题'}">${this.hidden ? '已隐' : '显/隐'}</button>
+      <span class="sp-sep"></span>
+      <div class="sp-seg" role="group" aria-label="书写方式">
+        <button type="button" class="sp-btn ${this.inputMode === 'pen' ? 'on' : ''}" data-imode="pen" title="仅 Apple Pencil 落笔直写，手指照常滚动点选项">仅Pencil</button>
+        <button type="button" class="sp-btn ${this.inputMode === 'all' ? 'on' : ''}" data-imode="all" title="手指、鼠标、触控笔均可画">手+笔</button>
+      </div>
+      ${this.inputMode === 'all' ? `<button type="button" class="sp-btn ${this.drawActive ? 'accent-on' : ''}" id="spToggleDraw">${this.drawActive ? '书写中' : '点选中'}</button>` : ''}
+      <button type="button" class="sp-btn sp-close" id="spClose" title="收起工具条">×</button>
+    </div>`;
+
+    this.bindDrag($('#spDrag', this.barEl));
+    $$('[data-paper]', this.barEl).forEach(b => b.onclick = () => this.setPaperMode(b.dataset.paper));
+    $$('[data-color]', this.barEl).forEach(b => b.onclick = () => {
+      this.color = b.dataset.color;
+      this.tool = 'pen';
+      if (this.inputMode === 'all') this.drawActive = true;
+      this.applyLayerState();
+      this.renderBar();
+    });
+    $$('[data-width]', this.barEl).forEach(b => b.onclick = () => {
+      this.widthKey = b.dataset.width;
+      this.tool = 'pen';
+      this.applyLayerState();
+      this.renderBar();
+    });
+    $('#spEraser', this.barEl).onclick = () => {
+      this.tool = this.tool === 'eraser' ? 'pen' : 'eraser';
+      if (this.inputMode === 'all') this.drawActive = true;
+      this.applyLayerState();
+      this.renderBar();
+    };
+    $('#spUndo', this.barEl).onclick = () => this.undo();
+    $('#spClear', this.barEl).onclick = () => this.clearCurrent();
+    $('#spHide', this.barEl).onclick = () => {
+      this.hidden = !this.hidden;
+      this.applyLayerState();
+      this.renderBar();
+    };
+    $$('[data-imode]', this.barEl).forEach(b => b.onclick = () => this.setInputMode(b.dataset.imode));
+    const td = $('#spToggleDraw', this.barEl);
+    if (td) td.onclick = () => {
+      this.drawActive = !this.drawActive;
+      this.applyLayerState();
+      this.renderBar();
+    };
+    $('#spClose', this.barEl).onclick = () => {
+      this.expanded = false;
+      this.renderBar();
+    };
+  },
+};
+
 /* ---------------- 路由 ---------------- */
 const routes = [];
 const route = (re, fn) => routes.push({ re, fn });
@@ -1211,8 +1820,9 @@ function nav() {
 async function render(fn, m, query) {
   if (TIMER) { clearInterval(TIMER); TIMER = null; }
   document.onkeydown = null;
-  // 登录门禁：线上版必须登录才能做题；本地离线版（无账号服务）不拦
   const path = (location.hash.slice(1) || '/home').split('?')[0];
+  if (path !== '/run') Scratchpad.unmount();
+  // 登录门禁：线上版必须登录才能做题；本地离线版（无账号服务）不拦
   if (Auth.server === true && !Auth.user && path !== '/account') {
     Auth.redirect = location.hash;
     location.hash = '#/account';
@@ -2377,6 +2987,12 @@ route(/^\/run$/, async v => {
       rnote.onblur = saveNote;
       rnote.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); rnote.blur(); } };
     }
+    const qcard = $('.qcard', box);
+    if (qcard) {
+      Scratchpad.mount(qcard, q.id);
+      const matEl = $('.mat', qcard);
+      if (matEl) matEl.addEventListener('toggle', () => Scratchpad.syncCanvasSize());
+    }
   }
 
   const expHtml = (q, sel) => {
@@ -2592,6 +3208,7 @@ async function boot() {
   await Auth.init();
   nav();
   D.meta(); D.papers();
+  if (Auth.server === false) GhSync.silentStartupPull();
 }
 // 关页面前尽量把未同步的记录推上去
 window.addEventListener('pagehide', () => {
