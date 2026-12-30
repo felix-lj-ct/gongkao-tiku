@@ -331,6 +331,46 @@ p.sub{color:var(--ink2);font-size:13.5px;margin:0 0 20px}
 .acct .nm b{display:block;font-weight:600;font-size:12.5px}
 .acct .nm span{display:block;font-size:10.5px;color:var(--ink3);line-height:1.3}
 .acct .dot-on{width:6px;height:6px;border-radius:50%;background:var(--ok);flex:0 0 6px}
+.acct .dot-warn{width:6px;height:6px;border-radius:50%;background:var(--warn);flex:0 0 6px}
+
+/* ---------- GitHub 私有库云同步 ---------- */
+.gh-wrap{max-width:740px;display:flex;flex-direction:column;gap:16px}
+.gh-card{padding:20px 24px}
+.gh-head{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.gh-head .av-big{width:46px;height:46px;border-radius:13px;background:linear-gradient(150deg,#5b8bff,#3b6cf6);color:#fff;display:grid;place-items:center;font-size:19px;font-weight:700;flex:0 0 46px}
+.gh-head .av-big.off{background:#e6ebf3;color:var(--ink3)}
+.gh-head h2{margin:0;font-size:17px}
+.gh-head p{margin:2px 0 0;font-size:12.5px;color:var(--ink3)}
+.gh-meta{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-top:16px;padding-top:14px;border-top:1px solid var(--line2)}
+.gh-meta div span{display:block;font-size:11.5px;color:var(--ink3)}
+.gh-meta div b{display:block;font-size:14px;margin-top:2px;font-variant-numeric:tabular-nums;color:var(--ink)}
+.gh-pwd{position:relative;display:flex;align-items:center}
+.gh-pwd input{padding-right:64px}
+.gh-pwd .eye{position:absolute;right:8px;padding:4px 9px;border-radius:6px;font-size:12px;color:var(--ink2);background:#f4f6fa;border:1px solid var(--line2)}
+.gh-pwd .eye:hover{color:var(--ink);background:#eaeff7}
+.gh-fields{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.gh-msg{margin-top:14px;padding:10px 14px;border-radius:10px;font-size:13px;line-height:1.65;display:none}
+.gh-msg.on{display:block}
+.gh-msg.ok{background:var(--ok-soft);color:#147a38;border:1px solid #bce8cb}
+.gh-msg.err{background:var(--bad-soft);color:#b92b2a;border:1px solid #f4c6c6}
+.gh-msg.info{background:var(--accent-soft);color:#264ec2;border:1px solid #cddbff}
+.btn.danger{color:var(--bad);border-color:#f2cccc}
+.btn.danger:hover{background:var(--bad-soft);border-color:#e8adad;color:var(--bad)}
+.gh-guide{border:1px solid var(--line);background:#fafbfd;border-radius:12px;padding:0 18px}
+.gh-guide summary{cursor:pointer;font-size:13.5px;font-weight:600;color:var(--ink);padding:13px 0;list-style:none;display:flex;gap:8px;align-items:center}
+.gh-guide summary::-webkit-details-marker{display:none}
+.gh-guide summary:before{content:"▸";font-size:11px;color:var(--ink3);transition:.2s}
+.gh-guide[open] summary:before{transform:rotate(90deg)}
+.gh-guide .gbody{padding:4px 0 16px;border-top:1px solid var(--line2);font-size:13px;line-height:1.85;color:var(--ink2)}
+.gh-guide ol{margin:8px 0 8px 18px;padding:0}
+.gh-guide li{margin:4px 0}
+.gh-guide code{background:#eef1f6;color:var(--ink);padding:1px 6px;border-radius:5px;font-size:12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+.gh-note{font-size:12px;color:var(--ink3);line-height:1.7;margin:10px 0 0}
+@media (max-width:820px){
+  .gh-fields{grid-template-columns:1fr}
+  .gh-meta{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .gh-card{padding:16px 16px}
+}
 
 .auth-wrap{max-width:420px;margin:6vh auto 0}
 .auth-card{background:#fff;border:1px solid var(--line);border-radius:16px;padding:26px 26px 22px;box-shadow:var(--shadow)}

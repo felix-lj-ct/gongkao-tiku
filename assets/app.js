@@ -178,6 +178,11 @@ const Sync = {
   reset() { clearTimeout(this.timer); this.timer = null; this.state = 'idle'; },
 
   touch() {
+    if (Auth.server === false) {
+      GhSync.markDirty();
+      syncNav();
+      return;
+    }
     if (!Auth.user) return;
     clearTimeout(this.timer);
     this.timer = setTimeout(() => this.push(), 3000);
@@ -247,6 +252,342 @@ function mergeLogs(local, remote) {
   return out.length > 30000 ? out.slice(-30000) : out;
 }
 
+function mergePaper(local, remote) {
+  const out = { ...(local || {}) };
+  for (const [k, v] of Object.entries(remote || {})) {
+    if (!v || typeof v !== 'object') continue;
+    const cur = out[k];
+    if (!cur) { out[k] = v; continue; }
+    const vt = v.ts || 0, ct = cur.ts || 0;
+    if (vt > ct) { out[k] = v; continue; }
+    if (vt === ct) {
+      const vn = Object.values(v.ans || {}).filter(Boolean).length;
+      const cn = Object.values(cur.ans || {}).filter(Boolean).length;
+      if ((v.done && !cur.done) || vn > cn) out[k] = v;
+    }
+  }
+  return out;
+}
+
+/* ---------------- GitHub 私有库同步（纯静态本地模式） ---------------- */
+const GH_CFG_KEY = 'xc_gh_sync_cfg';
+const GH_DEFAULTS = {
+  repo: 'felix-lj-ct/gongkao-records',
+  path: 'records/progress.json',
+  token: '',
+  lastSyncAt: 0,
+  lastAction: '',
+  dirty: 0,
+  verified: false,
+};
+
+function utf8ToB64(str) {
+  const bytes = new TextEncoder().encode(str);
+  let bin = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+function b64ToUtf8(b64) {
+  const bin = atob(String(b64 || '').replace(/\s/g, ''));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new TextDecoder('utf-8').decode(bytes);
+}
+
+function fmtDateTime(ts) {
+  if (!ts) return '尚未同步';
+  const d = new Date(ts);
+  const pad = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function fmtShortTime(ts) {
+  if (!ts) return '';
+  const d = new Date(ts);
+  const pad = n => String(n).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+const GhSync = {
+  busy: false,
+
+  cfg() {
+    try {
+      const raw = localStorage.getItem(GH_CFG_KEY);
+      const parsed = raw ? JSON.parse(raw) : {};
+      return { ...GH_DEFAULTS, ...(parsed && typeof parsed === 'object' ? parsed : {}) };
+    } catch (e) {
+      return { ...GH_DEFAULTS };
+    }
+  },
+
+  save(patch) {
+    const next = { ...this.cfg(), ...patch };
+    try { localStorage.setItem(GH_CFG_KEY, JSON.stringify(next)); } catch (e) {}
+    return next;
+  },
+
+  clearToken() {
+    return this.save({ token: '', verified: false });
+  },
+
+  markDirty() {
+    const c = this.cfg();
+    this.save({ dirty: (c.dirty || 0) + 1 });
+  },
+
+  hasToken() {
+    return !!this.cfg().token.trim();
+  },
+
+  parseTarget(c) {
+    const cfg = c || this.cfg();
+    const repo = String(cfg.repo || '').trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '').replace(/^\/+|\/+$/g, '');
+    const parts = repo.split('/');
+    if (parts.length !== 2 || !parts[0] || !parts[1]) {
+      return { ok: false, error: '仓库格式应为 owner/repo，例如 felix-lj-ct/gongkao-records' };
+    }
+    const path = String(cfg.path || '').trim().replace(/^\/+/, '');
+    if (!path) return { ok: false, error: '请填写文件路径，例如 records/progress.json' };
+    const token = String(cfg.token || '').trim();
+    if (!token) return { ok: false, error: '请先填写并保存 GitHub Fine-grained Token' };
+    const encodedPath = path.split('/').map(encodeURIComponent).join('/');
+    return {
+      ok: true,
+      owner: parts[0],
+      repoName: parts[1],
+      repo,
+      path,
+      encodedPath,
+      token,
+    };
+  },
+
+  headers(token) {
+    return {
+      Accept: 'application/vnd.github+json',
+      Authorization: 'Bearer ' + token,
+      'X-GitHub-Api-Version': '2022-11-28',
+    };
+  },
+
+  explainHttp(status, data, context) {
+    const msg = data && data.message ? `（${data.message}）` : '';
+    if (status === 401) return 'Token 无效或已过期，请检查后重新输入。';
+    if (status === 403) return '权限不足：请确认 Token 已授予该仓库 Contents 的「Read and write」权限' + msg;
+    if (status === 404) return context === 'file'
+      ? '远端尚未创建进度文件，可先点击「推送同步」自动创建。'
+      : '找不到该仓库或当前 Token 无访问权限，请核对仓库名（owner/repo）与 Token 授权仓库。';
+    if (status === 409) return '远端文件刚刚发生变更（冲突），请重试。';
+    if (status === 422) return '提交参数无效，请检查文件路径是否正确' + msg;
+    return `GitHub API 请求失败（HTTP ${status}）${msg}`;
+  },
+
+  async apiJson(url, opts) {
+    let r;
+    try {
+      r = await fetch(url, opts);
+    } catch (e) {
+      return { ok: false, status: 0, data: null, error: '网络请求失败，请检查网络连接或浏览器代理设置。' };
+    }
+    let data = null;
+    try { data = await r.json(); } catch (e) {}
+    return { ok: r.ok, status: r.status, data };
+  },
+
+  async testConnection(override) {
+    const t = this.parseTarget(override ? { ...this.cfg(), ...override } : null);
+    if (!t.ok) return { ok: false, message: t.error };
+
+    const repoUrl = `https://api.github.com/repos/${encodeURIComponent(t.owner)}/${encodeURIComponent(t.repoName)}`;
+    const r = await this.apiJson(repoUrl, { headers: this.headers(t.token), cache: 'no-store' });
+    if (!r.ok) {
+      this.save({ verified: false });
+      return { ok: false, message: r.error || this.explainHttp(r.status, r.data, 'repo') };
+    }
+    const perms = r.data && r.data.permissions;
+    if (perms && perms.push === false) {
+      this.save({ verified: false });
+      return { ok: false, message: '仓库可访问，但当前 Token 只有只读权限，请在 GitHub 开启 Contents 的「Read and write」权限。' };
+    }
+
+    const fileUrl = `${repoUrl}/contents/${t.encodedPath}`;
+    const fr = await this.apiJson(fileUrl, { headers: this.headers(t.token), cache: 'no-store' });
+    if (fr.ok) {
+      this.save({ verified: true });
+      const kb = fr.data && typeof fr.data.size === 'number' ? (fr.data.size / 1024).toFixed(1) + ' KB' : '';
+      return {
+        ok: true,
+        message: `连接成功！仓库 ${t.repo}${r.data && r.data.private ? '（私有）' : ''} 可读写，已找到远端文件 ${t.path}${kb ? `（${kb}）` : ''}。`,
+      };
+    }
+    if (fr.status === 404) {
+      this.save({ verified: true });
+      return {
+        ok: true,
+        message: `连接成功！仓库 ${t.repo}${r.data && r.data.private ? '（私有）' : ''} 可读写，远端尚无 ${t.path}，首次推送将自动创建。`,
+      };
+    }
+    this.save({ verified: false });
+    return { ok: false, message: fr.error || this.explainHttp(fr.status, fr.data, 'file') };
+  },
+
+  parsePayload(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const src = (raw.data && typeof raw.data === 'object' && !Array.isArray(raw.data)) ? raw.data : raw;
+    const hasAny = ('wrong' in src) || ('star' in src) || ('log' in src) || ('paper' in src);
+    if (!hasAny) return null;
+    return {
+      wrong: src.wrong && typeof src.wrong === 'object' && !Array.isArray(src.wrong) ? src.wrong : {},
+      star: src.star && typeof src.star === 'object' && !Array.isArray(src.star) ? src.star : {},
+      log: Array.isArray(src.log) ? src.log : [],
+      paper: src.paper && typeof src.paper === 'object' && !Array.isArray(src.paper) ? src.paper : {},
+    };
+  },
+
+  localSnapshot() {
+    return {
+      schemaVersion: 1,
+      updatedAt: new Date().toISOString(),
+      wrong: Store.wrong(),
+      star: Store.star(),
+      log: Store.log(),
+      paper: Store.paperP(),
+    };
+  },
+
+  mergeIntoLocal(remote) {
+    const nw = mergeMap(Store.wrong(), remote.wrong);
+    const ns = mergeMap(Store.star(), remote.star);
+    const nl = mergeLogs(Store.log(), remote.log);
+    const np = mergePaper(Store.paperP(), remote.paper);
+    LS.set('wrong', nw);
+    LS.set('star', ns);
+    LS.set('log', nl);
+    LS.set('paper', np);
+    return {
+      schemaVersion: 1,
+      updatedAt: new Date().toISOString(),
+      wrong: nw,
+      star: ns,
+      log: nl,
+      paper: np,
+    };
+  },
+
+  async fetchRemoteFile(t) {
+    const url = `https://api.github.com/repos/${encodeURIComponent(t.owner)}/${encodeURIComponent(t.repoName)}/contents/${t.encodedPath}`;
+    const r = await this.apiJson(url, { headers: this.headers(t.token), cache: 'no-store' });
+    if (r.status === 404) return { ok: true, exists: false, sha: null, data: null };
+    if (!r.ok) return { ok: false, message: r.error || this.explainHttp(r.status, r.data, 'file') };
+    if (!r.data || !r.data.sha) return { ok: false, message: '远端返回格式异常，缺少文件 sha。' };
+
+    let contentStr = '';
+    if (r.data.content) {
+      contentStr = b64ToUtf8(r.data.content);
+    } else if (r.data.download_url) {
+      const dr = await fetch(r.data.download_url, { headers: this.headers(t.token), cache: 'no-store' });
+      if (!dr.ok) return { ok: false, message: `读取远端大文件失败（HTTP ${dr.status}）。` };
+      contentStr = await dr.text();
+    }
+    let parsed = null;
+    if (contentStr.trim()) {
+      try { parsed = JSON.parse(contentStr); }
+      catch (e) { return { ok: false, message: '远端文件内容不是合法 JSON，请检查仓库文件。' }; }
+    }
+    const norm = parsed ? this.parsePayload(parsed) : null;
+    return { ok: true, exists: true, sha: r.data.sha, data: norm };
+  },
+
+  async pushSync() {
+    const t = this.parseTarget();
+    if (!t.ok) return { ok: false, message: t.error };
+    const url = `https://api.github.com/repos/${encodeURIComponent(t.owner)}/${encodeURIComponent(t.repoName)}/contents/${t.encodedPath}`;
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const rf = await this.fetchRemoteFile(t);
+      if (!rf.ok) return rf;
+
+      const merged = rf.data ? this.mergeIntoLocal(rf.data) : this.localSnapshot();
+      const now = Date.now();
+      const body = {
+        message: `同步刷题进度 ${fmtDateTime(now)}`,
+        content: utf8ToB64(JSON.stringify(merged, null, 2)),
+      };
+      if (rf.sha) body.sha = rf.sha;
+
+      const pr = await this.apiJson(url, {
+        method: 'PUT',
+        headers: { ...this.headers(t.token), 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (pr.status === 409 && attempt === 0) continue;
+      if (!pr.ok) return { ok: false, message: pr.error || this.explainHttp(pr.status, pr.data, 'file') };
+
+      this.save({ lastSyncAt: now, lastAction: 'push', dirty: 0, verified: true });
+      syncNav();
+      return {
+        ok: true,
+        message: `推送成功！已${rf.exists ? '先合并远端再写入' : '创建'} ${t.repo}/${t.path}（作答 ${fmt(merged.log.length)} 条，错题 ${Object.keys(merged.wrong).length} 题，收藏 ${Object.keys(merged.star).length} 题）。`,
+      };
+    }
+    return { ok: false, message: '远端持续发生冲突，请稍后重试。' };
+  },
+
+  async pullSync() {
+    const t = this.parseTarget();
+    if (!t.ok) return { ok: false, message: t.error };
+    const rf = await this.fetchRemoteFile(t);
+    if (!rf.ok) return rf;
+    if (!rf.exists) {
+      return { ok: false, message: `远端仓库中还没有 ${t.path}，可先点击「推送同步」上传当前记录。` };
+    }
+    if (!rf.data) {
+      return { ok: false, message: '远端文件缺少有效学习记录字段（wrong / star / log / paper）。' };
+    }
+    const merged = this.mergeIntoLocal(rf.data);
+    this.save({ lastSyncAt: Date.now(), lastAction: 'pull', dirty: 0, verified: true });
+    syncNav();
+    return {
+      ok: true,
+      message: `拉取并合并成功！当前本地共 ${fmt(merged.log.length)} 条作答记录、${Object.keys(merged.wrong).length} 道错题、${Object.keys(merged.star).length} 道收藏、${Object.keys(merged.paper).length} 套卷进度。`,
+    };
+  },
+
+  exportJson() {
+    const snap = this.localSnapshot();
+    const blob = new Blob([JSON.stringify(snap, null, 2)], { type: 'application/json' });
+    const a = document.createElement('a');
+    const url = URL.createObjectURL(blob);
+    a.href = url;
+    a.download = 'xingce-progress-' + todayKey() + '.json';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    return snap;
+  },
+
+  importJsonText(text) {
+    let raw;
+    try { raw = JSON.parse(text); }
+    catch (e) { return { ok: false, message: '导入失败：文件内容不是合法的 JSON 格式。' }; }
+    const parsed = this.parsePayload(raw);
+    if (!parsed) {
+      return { ok: false, message: '导入失败：未找到有效的记录字段（wrong / star / log / paper）。' };
+    }
+    const merged = this.mergeIntoLocal(parsed);
+    this.markDirty();
+    syncNav();
+    return {
+      ok: true,
+      message: `导入并合并成功！当前共 ${fmt(merged.log.length)} 条作答、${Object.keys(merged.wrong).length} 道错题、${Object.keys(merged.star).length} 道收藏、${Object.keys(merged.paper).length} 套卷进度。`,
+    };
+  },
+};
+
 /* ---------------- 会话 ---------------- */
 let RUN = null, TIMER = null;
 function saveRun() { try { sessionStorage.setItem('xc.run', JSON.stringify(RUN)); } catch (e) {} }
@@ -308,14 +649,44 @@ function syncNav() {
 
 function drawAcct() {
   const el = $('#acct');
-  if (!el) return;
+  const full = $('#navAcctFull'), mini = $('#navAcctMini'), badge = $('#nSync');
   if (Auth.server === false) {
-    el.innerHTML = `<div class="acct" style="cursor:default">
-      <span class="av guest">本</span>
-      <span class="nm"><b>本地模式</b><span>未连接账号服务</span></span></div>`;
-    const h = $('#sideHint'); if (h) h.textContent = '数据全部本地，断网可用';
+    if (full) full.textContent = '云同步';
+    if (mini) mini.textContent = '同步';
+    const cfg = GhSync.cfg();
+    const hasTok = !!cfg.token.trim();
+    const dirty = cfg.dirty || 0;
+    if (badge) badge.textContent = hasTok && dirty ? dirty : '';
+    if (el) {
+      let sub = '未配置 Token';
+      let dot = '';
+      if (hasTok) {
+        if (dirty > 0) {
+          sub = `${dirty} 项待同步`;
+          dot = '<span class="dot-warn"></span>';
+        } else if (cfg.lastSyncAt) {
+          sub = `已同步 ${fmtShortTime(cfg.lastSyncAt)}`;
+          dot = '<span class="dot-on"></span>';
+        } else {
+          sub = cfg.verified ? '已连接' : '已配置 Token';
+          dot = cfg.verified ? '<span class="dot-on"></span>' : '';
+        }
+      }
+      el.innerHTML = `<div class="acct" id="acctBtn">
+        <span class="av ${hasTok ? '' : 'guest'}">云</span>
+        <span class="nm"><b>云同步</b><span>${esc(sub)}</span></span>
+        ${dot}</div>`;
+      const b = $('#acctBtn');
+      if (b) b.onclick = () => location.hash = '#/account';
+    }
+    const h = $('#sideHint');
+    if (h) h.textContent = hasTok ? '本地存储 · GitHub 私有库同步' : '数据全部本地，可配置云同步';
     return;
   }
+  if (full) full.textContent = '我的';
+  if (mini) mini.textContent = '我的';
+  if (badge) badge.textContent = '';
+  if (!el) return;
   if (Auth.user) {
     const st = Sync.state === 'saving' ? '同步中…' : (Sync.state === 'error' ? '同步失败' : '已同步');
     el.innerHTML = `<div class="acct" id="acctBtn">
@@ -511,7 +882,7 @@ route(/^\/paper\/(\d+)$/, async (v, m) => {
   if (prog) {
     $('#resume').onclick = beginPaper;
     $('#restart').onclick = () => {
-      const pp = Store.paperP(); delete pp[idx]; LS.set('paper', pp);
+      const pp = Store.paperP(); delete pp[idx]; LS.set('paper', pp); Sync.touch();
       startRun('paper', p.t, allLocs(), { paper: idx });
     };
   }
@@ -674,7 +1045,7 @@ route(/^\/wrong$/, async v => {
   </div>
   <div id="list"></div>`;
   $('#redo').onclick = () => startRun('drill', '错题重做', ids.map(id => w[id].loc).filter(x => x != null));
-  $('#clear').onclick = () => { if (confirm('确定清空错题本？')) { LS.set('wrong', {}); nav(); } };
+  $('#clear').onclick = () => { if (confirm('确定清空错题本？')) { LS.set('wrong', {}); Sync.touch(); nav(); } };
   if (!ids.length) { $('#list').innerHTML = '<div class="empty"><div class="big">○</div><p>还没有错题，去做几道题吧</p><a class="btn primary" href="#/drill">开始练习</a></div>'; return; }
 
   const qs = await getQs(ids.map(id => w[id].loc));
@@ -689,7 +1060,7 @@ route(/^\/wrong$/, async v => {
   $('#list').onclick = e => {
     const b = e.target.closest('button'); if (!b) return;
     if (b.dataset.do != null) startRun('drill', '错题重做', [+b.dataset.do]);
-    if (b.dataset.del) { const ww = Store.wrong(); delete ww[b.dataset.del]; LS.set('wrong', ww); nav(); }
+    if (b.dataset.del) { const ww = Store.wrong(); delete ww[b.dataset.del]; LS.set('wrong', ww); Sync.touch(); nav(); }
   };
 });
 
@@ -707,7 +1078,7 @@ route(/^\/star$/, async v => {
   $('#list').onclick = e => {
     const b = e.target.closest('button'); if (!b) return;
     if (b.dataset.do != null) startRun('drill', '收藏重做', [+b.dataset.do]);
-    if (b.dataset.del) { const ss = Store.star(); delete ss[b.dataset.del]; LS.set('star', ss); nav(); }
+    if (b.dataset.del) { const ss = Store.star(); delete ss[b.dataset.del]; LS.set('star', ss); Sync.touch(); nav(); }
   };
 });
 
@@ -716,21 +1087,267 @@ const UNAME_RE = /^[A-Za-z0-9_\u4e00-\u9fa5]{2,20}$/;
 
 route(/^\/account$/, async v => {
   if (Auth.server === false) {
-    v.innerHTML = `<h1 class="pg">我的</h1>
-      <p class="sub">当前运行的是本地离线版，没有账号服务。</p>
-      <div class="card" style="padding:22px 24px;max-width:600px">
-        <p style="margin:0 0 12px;font-size:13.5px;line-height:1.8">
-          本地版把学习记录存在这台电脑的浏览器里，<b>不联网、不需要登录</b>，关掉浏览器也不会丢。</p>
-        <p style="margin:0;font-size:12.5px;color:var(--ink2);line-height:1.8">
-          如果你用的是线上版（<span class="muted">xingce-tiku.apps.workbuddy.host</span>），这里会显示登录入口，
-          登录后错题本、收藏和学习统计会跟着账号走，换设备也能接着做。</p>
-      </div>`;
+    renderGhSync(v);
     return;
   }
 
   if (Auth.user) return renderProfile(v);
   return renderAuth(v);
 });
+
+function renderGhSync(v) {
+  let feedback = null; // { kind: 'ok'|'err'|'info', text: string }
+  let showToken = false;
+
+  const draw = () => {
+    const cfg = GhSync.cfg();
+    const hasTok = !!cfg.token.trim();
+    const dirty = cfg.dirty || 0;
+    const lg = Store.log();
+    const w = Object.keys(Store.wrong()).length;
+    const s = Object.keys(Store.star()).length;
+    const p = Object.keys(Store.paperP()).length;
+
+    let pillText = '未配置 Token';
+    let pillCls = 'off';
+    let headSub = '仅本地保存，配置 GitHub 私有库 Token 后可跨设备同步';
+    if (hasTok) {
+      if (cfg.verified || cfg.lastSyncAt) {
+        pillText = dirty > 0 ? `已连接 · ${dirty} 项待同步` : '已连接';
+        pillCls = dirty > 0 ? 'warn' : '';
+        headSub = `目标：${cfg.repo} · ${cfg.path}`;
+      } else {
+        pillText = '已保存 · 待测试';
+        pillCls = 'warn';
+        headSub = `目标：${cfg.repo} · ${cfg.path}`;
+      }
+    }
+
+    v.innerHTML = `
+    <h1 class="pg">云同步</h1>
+    <p class="sub">当前为纯静态本地模式，可通过你的 GitHub 私有仓库同步刷题记录，也支持离线导出 / 导入 JSON 备份。</p>
+
+    <div class="gh-wrap">
+      <div class="card gh-card">
+        <div class="gh-head">
+          <div class="av-big ${hasTok ? '' : 'off'}">云</div>
+          <div style="flex:1;min-width:0">
+            <h2>GitHub 私有库同步</h2>
+            <p>${esc(headSub)}</p>
+          </div>
+          <span class="pill ${pillCls}">${esc(pillText)}</span>
+        </div>
+        <div class="gh-meta">
+          <div><span>连接状态</span><b>${hasTok ? (cfg.verified || cfg.lastSyncAt ? '已连接' : '已配置 Token') : '未配置 Token'}</b></div>
+          <div><span>最近同步</span><b>${esc(fmtDateTime(cfg.lastSyncAt))}</b></div>
+          <div><span>本地未同步变更</span><b>${dirty} 项</b></div>
+          <div><span>本地记录</span><b>${fmt(lg.length)} 题 · 错 ${w} · 藏 ${s} · 卷 ${p}</b></div>
+        </div>
+      </div>
+
+      <div class="card gh-card">
+        <div class="sec-title" style="margin:0 0 14px">
+          <h3>仓库与 Token 配置</h3>
+          <span>仅保存在本机浏览器 localStorage</span>
+        </div>
+        <form id="ghForm" autocomplete="off">
+          <div class="gh-fields">
+            <div class="field">
+              <label for="ghRepo">私有仓库（owner/repo）</label>
+              <input id="ghRepo" type="text" value="${esc(cfg.repo)}" placeholder="felix-lj-ct/gongkao-records" spellcheck="false" />
+            </div>
+            <div class="field">
+              <label for="ghPath">文件路径</label>
+              <input id="ghPath" type="text" value="${esc(cfg.path)}" placeholder="records/progress.json" spellcheck="false" />
+            </div>
+          </div>
+          <div class="field">
+            <label for="ghToken">GitHub Token（Fine-grained PAT）</label>
+            <div class="gh-pwd">
+              <input id="ghToken" type="${showToken ? 'text' : 'password'}" value="${esc(cfg.token)}" placeholder="github_pat_..." autocomplete="off" spellcheck="false" />
+              <button class="eye" type="button" id="ghEye">${showToken ? '隐藏' : '显示'}</button>
+            </div>
+          </div>
+          <div class="row" style="margin-top:6px">
+            <button class="btn primary" type="submit" id="ghSave">保存配置</button>
+            <button class="btn" type="button" id="ghTest">测试连接</button>
+            <button class="btn danger" type="button" id="ghClear" ${hasTok ? '' : 'disabled'}>清除 Token</button>
+          </div>
+        </form>
+        <p class="gh-note">安全说明：Token 仅存在当前浏览器的 <code>localStorage</code>（键 <code>${GH_CFG_KEY}</code>），请求直接发往 <code>api.github.com</code>，绝不写入本仓库或经过任何第三方中转。</p>
+      </div>
+
+      <div class="card gh-card">
+        <div class="sec-title" style="margin:0 0 12px">
+          <h3>同步操作</h3>
+          <span>推送前自动先拉取远端做合并，避免多设备互相覆盖</span>
+        </div>
+        <div class="row">
+          <button class="btn primary" type="button" id="ghPush">推送同步（本地 → GitHub）</button>
+          <button class="btn" type="button" id="ghPull">拉取同步（GitHub → 本地）</button>
+        </div>
+        <p class="gh-note">合并规则：作答日志（log）按 <code>题号 + 时间戳</code> 去重合并；错题本（wrong）、收藏（star）、套卷进度（paper）按最新时间戳保留。</p>
+        <div id="ghMsg" class="gh-msg ${feedback ? 'on ' + feedback.kind : ''}">${feedback ? esc(feedback.text) : ''}</div>
+      </div>
+
+      <div class="card gh-card">
+        <div class="sec-title" style="margin:0 0 12px">
+          <h3>离线备份（无需 Token）</h3>
+          <span>导入时会与当前本地记录合并</span>
+        </div>
+        <div class="row">
+          <button class="btn" type="button" id="ghExport">导出本地记录 (.json)</button>
+          <button class="btn" type="button" id="ghImportBtn">导入记录 (.json)</button>
+          <input id="ghImportFile" type="file" accept=".json,application/json" style="display:none" />
+        </div>
+      </div>
+
+      <details class="gh-guide">
+        <summary>如何生成仅限单仓库权限的 Fine-grained Token</summary>
+        <div class="gbody">
+          <ol>
+            <li>打开 GitHub → 右上角头像 → <b>Settings</b> → 左侧最下方 <b>Developer settings</b> → <b>Personal access tokens</b> → <b>Fine-grained tokens</b> → 点击 <b>Generate new token</b>。</li>
+            <li><b>Token name</b> 填一个便于识别的名字（如 <code>gongkao-sync</code>），<b>Expiration</b> 选择合适的有效期（如 90 天或 1 年）。</li>
+            <li><b>Repository access</b> 选择 <b>Only select repositories</b>，只勾选你的私有记录仓库（例如 <code>felix-lj-ct/gongkao-records</code>）。</li>
+            <li>展开 <b>Permissions → Repository permissions</b>，找到 <b>Contents</b>，将权限改为 <b>Read and write</b>（其余权限全部保持 No access）。</li>
+            <li>点击底部 <b>Generate token</b>，复制生成的 <code>github_pat_...</code> 粘贴到上方输入框并点击「保存配置」→「测试连接」。</li>
+          </ol>
+        </div>
+      </details>
+    </div>`;
+
+    const setMsg = (kind, text) => {
+      feedback = { kind, text };
+      const box = $('#ghMsg', v);
+      if (box) {
+        box.className = 'gh-msg on ' + kind;
+        box.textContent = text;
+      }
+    };
+
+    const readInputs = () => ({
+      repo: ($('#ghRepo', v).value || '').trim() || GH_DEFAULTS.repo,
+      path: ($('#ghPath', v).value || '').trim() || GH_DEFAULTS.path,
+      token: ($('#ghToken', v).value || '').trim(),
+    });
+
+    const persistInputs = () => {
+      const prev = GhSync.cfg();
+      const inp = readInputs();
+      const changed = inp.repo !== prev.repo || inp.path !== prev.path || inp.token !== prev.token;
+      GhSync.save({ ...inp, verified: changed ? false : prev.verified });
+      syncNav();
+      return inp;
+    };
+
+    const setBusy = (on, activeId, activeLabel) => {
+      GhSync.busy = on;
+      ['#ghSave', '#ghTest', '#ghClear', '#ghPush', '#ghPull', '#ghExport', '#ghImportBtn'].forEach(sel => {
+        const b = $(sel, v);
+        if (!b) return;
+        if (on) {
+          b.dataset.orig = b.textContent;
+          b.disabled = true;
+          if (sel === activeId && activeLabel) b.textContent = activeLabel;
+        } else {
+          if (b.dataset.orig) b.textContent = b.dataset.orig;
+          b.disabled = sel === '#ghClear' ? !GhSync.hasToken() : false;
+        }
+      });
+    };
+
+    $('#ghEye', v).onclick = () => {
+      const inp = $('#ghToken', v);
+      showToken = !showToken;
+      inp.type = showToken ? 'text' : 'password';
+      $('#ghEye', v).textContent = showToken ? '隐藏' : '显示';
+    };
+
+    $('#ghForm', v).onsubmit = e => {
+      e.preventDefault();
+      const inp = persistInputs();
+      feedback = { kind: 'ok', text: inp.token ? '配置已保存到本机浏览器 localStorage。' : '仓库与路径已保存（当前未填写 Token）。' };
+      toast('配置已保存');
+      draw();
+    };
+
+    $('#ghClear', v).onclick = () => {
+      if (!confirm('确定清除本机保存的 GitHub Token？不会影响你的本地做题记录和远端仓库文件。')) return;
+      GhSync.clearToken();
+      syncNav();
+      feedback = { kind: 'info', text: '已清除本机保存的 Token。' };
+      toast('Token 已清除');
+      draw();
+    };
+
+    $('#ghTest', v).onclick = async () => {
+      if (GhSync.busy) return;
+      persistInputs();
+      setBusy(true, '#ghTest', '测试中…');
+      setMsg('info', '正在连接 GitHub API 检查仓库读写权限…');
+      const res = await GhSync.testConnection();
+      setBusy(false);
+      feedback = { kind: res.ok ? 'ok' : 'err', text: res.message };
+      toast(res.ok ? '连接成功' : '连接失败');
+      syncNav();
+      draw();
+    };
+
+    $('#ghPush', v).onclick = async () => {
+      if (GhSync.busy) return;
+      persistInputs();
+      setBusy(true, '#ghPush', '推送同步中…');
+      setMsg('info', '正在拉取远端最新记录并合并推送到 GitHub…');
+      const res = await GhSync.pushSync();
+      setBusy(false);
+      feedback = { kind: res.ok ? 'ok' : 'err', text: res.message };
+      toast(res.ok ? '推送同步完成' : '推送失败');
+      draw();
+    };
+
+    $('#ghPull', v).onclick = async () => {
+      if (GhSync.busy) return;
+      persistInputs();
+      setBusy(true, '#ghPull', '拉取同步中…');
+      setMsg('info', '正在从 GitHub 私有库读取进度并合并到本地…');
+      const res = await GhSync.pullSync();
+      setBusy(false);
+      feedback = { kind: res.ok ? 'ok' : 'err', text: res.message };
+      toast(res.ok ? '拉取合并完成' : '拉取失败');
+      draw();
+    };
+
+    $('#ghExport', v).onclick = () => {
+      const snap = GhSync.exportJson();
+      feedback = {
+        kind: 'ok',
+        text: `已导出本地记录（作答 ${fmt(snap.log.length)} 条，错题 ${Object.keys(snap.wrong).length} 题，收藏 ${Object.keys(snap.star).length} 题，套卷进度 ${Object.keys(snap.paper).length} 套）。`,
+      };
+      toast('已导出 JSON 文件');
+      draw();
+    };
+
+    $('#ghImportBtn', v).onclick = () => $('#ghImportFile', v).click();
+    $('#ghImportFile', v).onchange = e => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const res = GhSync.importJsonText(String(reader.result || ''));
+        feedback = { kind: res.ok ? 'ok' : 'err', text: res.message };
+        toast(res.ok ? '导入成功' : '导入失败');
+        draw();
+      };
+      reader.onerror = () => {
+        feedback = { kind: 'err', text: '读取本地文件失败，请重试。' };
+        draw();
+      };
+      reader.readAsText(file, 'utf-8');
+    };
+  };
+
+  draw();
+}
 
 function renderAuth(v, mode) {
   let tab = mode || 'login';
@@ -953,13 +1570,13 @@ route(/^\/stats$/, async v => {
   </div>`;
 
   $('#exp').onclick = () => {
-    const blob = new Blob([JSON.stringify({ log: lg, wrong: Store.wrong(), star: Store.star() }, null, 1)], { type: 'application/json' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob); a.download = 'xingce-record-' + todayKey() + '.json'; a.click();
+    GhSync.exportJson();
+    toast('已导出学习记录');
   };
   $('#reset').onclick = () => {
     if (!confirm('将清空作答记录、错题本、收藏，确定？')) return;
-    ['wrong', 'star', 'log', 'paper'].forEach(k => localStorage.removeItem('xc.' + k));
+    ['wrong', 'star', 'log', 'paper'].forEach(k => localStorage.removeItem(LS.key(k)));
+    Sync.touch();
     nav();
   };
 });
@@ -1123,6 +1740,7 @@ route(/^\/run$/, async v => {
     const p = Store.paperP();
     p[RUN.paper] = { ans: RUN.ans, judged: RUN.judged, res: RUN.res, idx: RUN.idx, done: RUN.done, ts: Date.now() };
     LS.set('paper', p);
+    Sync.touch();
   }
 
   function drawSheet() {
