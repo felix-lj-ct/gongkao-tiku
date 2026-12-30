@@ -413,10 +413,10 @@ a.hitem:hover{background:#fafbfe}
 .statbox{background:#fff;border:1px solid var(--line);border-radius:12px;padding:14px 16px}
 .statbox span{font-size:11.5px;color:var(--ink3)}
 .statbox b{display:block;font-size:22px;font-variant-numeric:tabular-nums;margin-top:2px;letter-spacing:-.5px}
-.bars{display:flex;align-items:flex-end;gap:8px;height:96px;padding:10px 2px 0}
-.bars .b{flex:1;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;gap:5px;height:100%}
+.bars{display:flex;align-items:flex-end;gap:clamp(3px,1.2vw,8px);height:96px;padding:10px 2px 0}
+.bars .b{flex:1;min-width:0;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;gap:5px;height:100%}
 .bars .b i{width:100%;max-width:34px;background:linear-gradient(180deg,#7ba1ff,#3b6cf6);border-radius:5px 5px 2px 2px;min-height:2px;transition:.3s}
-.bars .b em{font-size:10.5px;color:var(--ink3);font-variant-numeric:tabular-nums}
+.bars .b em{font-size:10.5px;white-space:nowrap;color:var(--ink3);font-variant-numeric:tabular-nums}
 .mrow{display:flex;align-items:center;gap:12px;padding:9px 0;border-bottom:1px solid var(--line2)}
 .mrow:last-child{border-bottom:none}
 .mrow .nm{flex:0 0 106px;font-size:13px}
@@ -623,5 +623,13 @@ a.hitem:hover{background:#fafbfe}
 }
 
 #qbox.loading{opacity:.45;pointer-events:none}
-.img-miss{font-size:12px;color:var(--warn);background:#fff4e5;border-radius:5px;padding:1px 6px}
+.img-miss{font-size:12px;color:var(--warn);background:#fff4e5;border-radius:5px;padding:1px 6px;cursor:pointer;text-decoration:underline}
 @media (max-width:600px){.tbl th,.tbl td{padding:10px 7px}.tbl th:first-child,.tbl td:first-child{padding-left:14px}.tbl td:last-child,.tbl th:last-child{padding-right:14px}.hitem{padding:12px 14px;gap:10px}.pitem .go{flex:0 0 auto}}
+
+/* 本机存不下时的提示条 */
+.store-warn{position:fixed;left:50%;top:calc(8px + env(safe-area-inset-top));transform:translateX(-50%);z-index:90;width:min(620px,calc(100vw - 20px));display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:10px 14px;border-radius:12px;background:#fff4e5;border:1px solid #f0c98a;color:#7a4a08;font-size:13px;line-height:1.5;box-shadow:0 6px 24px rgba(0,0,0,.12)}
+.store-warn span{flex:1 1 240px}
+body.store-bad{padding-top:104px}
+body.store-bad.run-mode{padding-top:0}
+body.store-bad.run-mode .run{top:104px;bottom:0;height:auto}
+@media (max-width:600px){.bars .b:nth-child(odd) em{visibility:hidden}}

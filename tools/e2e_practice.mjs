@@ -442,9 +442,10 @@ await test('兼容：闲置标签页关闭时，不会盖掉其他设备同步�
   const p = await open(PHONE);
   await paperStart(p); await click(p, '.opt'); await p.waitForTimeout(100);
   await p.evaluate(() => { const x = Store.paperP(); x[0] = { ...x[0], ans: { 0: 'A', 1: 'B', 2: 'C' }, idx: 2, ts: Date.now() + 5000 }; LS.set('paper', x); });
-  const before = await run(p, 'localStorage.getItem("xc.paper")');
+  // 逐题时间等内部字段可以补，答案、位置、更新时间都不能变
+  const state = () => run(p, '(({ans,idx,ts,done,t0})=>({ans,idx,ts,done,t0}))(Store.paperP()[0])'), before = await state();
   await p.reload({ waitUntil: 'networkidle' }); await p.waitForSelector('.opt');
-  assert.equal(await run(p, 'localStorage.getItem("xc.paper")'), before);
+  assert.deepEqual(await state(), before);
   assert.deepEqual(await run(p, '[RUN.idx,RUN.ans[2]]'), [2, 'C'], '应接着更新的那份进度');
   // 做题途中才同步到的进度也不能被下一次作答盖掉
   await p.evaluate(() => { const x = Store.paperP(); x[0] = { ...x[0], ans: { ...x[0].ans, 7: 'D' }, ts: Date.now() + 9000 }; LS.set('paper', x); });

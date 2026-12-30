@@ -87,35 +87,50 @@ async function getMat(q) {
   return (g && g[q.g]) || '';
 }
 
-/* ---------------- 本地存储（按账号隔离） ---------------- */
+/* ---------------- 本地存储（按账号隔离） ----------------
+   写入规则（本地、跨标签页、云端都按这套来）：
+   1. 不写旧快照。每次写入都是同步地「读最新 → 改或合并 → 写」，中间不 await。
+   2. 外来的数据（云端、导入、转存的、别的标签页的）一律经 mergeKind 或 mergeLogs 合并，不整份替换。
+   3. localStorage 写不进去的值留在 Held 里并转存 IndexedDB，腾出空间后再合并写回；两边都存不下就一直提示。 */
 const NS = { cur: '' };   // '' = 未登录/本地模式；'.u<用户名>' = 某个账号
+const rawGet = key => { try { return localStorage.getItem(key); } catch (e) { return null; } };
+const rawSet = (key, text) => { try { localStorage.setItem(key, text); return true; } catch (e) { return false; } };
+const parseJson = (text, d) => { try { return text ? JSON.parse(text) : d; } catch (e) { return d; } };
 const LS = {
   key(k) { return 'xc' + NS.cur + '.' + k; },
-  get(k, d) { try { const v = localStorage.getItem(LS.key(k)); return v ? JSON.parse(v) : d; } catch (e) { return d; } },
+  get(k, d) { return parseJson(Held.text(LS.key(k)), d); },
   set(k, v) { return LS.setText(k, JSON.stringify(v)); },
   setText(k, text) {
-    try { localStorage.setItem(LS.key(k), text); return true; }
-    catch (e) { warnStorage(); return false; }
+    const key = LS.key(k);
+    text = Tabs.keep(k, key, text);
+    if (rawSet(key, text)) { Held.map.delete(key); Tabs.wrote(k, key, text); return true; }
+    Held.add(k, key, text);
+    return false;
   },
-  del(k) { try { localStorage.removeItem(LS.key(k)); } catch (e) {} },
-  getRaw(ns, k) { try { const v = localStorage.getItem('xc' + ns + '.' + k); return v ? JSON.parse(v) : null; } catch (e) { return null; } },
+  del(k) { Held.map.delete(LS.key(k)); Tabs.recent.delete(LS.key(k)); try { localStorage.removeItem(LS.key(k)); } catch (e) {} },
+  getRaw(ns, k) { return parseJson(rawGet('xc' + ns + '.' + k), null); },
   delRaw(ns, k) { try { localStorage.removeItem('xc' + ns + '.' + k); } catch (e) {} },
 };
 function setNs(name) { NS.cur = name ? '.u' + name : ''; }
+const resetAt = () => Number(LS.get('resetAt', 0)) || 0;
 
-let _storageWarnAt = 0;
-function warnStorage() {
-  const now = Date.now();
-  if (now - _storageWarnAt < 60000) return;
-  _storageWarnAt = now;
-  toast('本机存储空间不足，新记录可能存不下，请到「云同步」页导出备份');
-}
+// 键的顺序不影响结果，用来判断两份数据是否相同
+const canon = v => JSON.stringify(v, (k, x) => (x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.keys(x).sort().map(n => [n, x[n]])) : x));
+// 同一类数据的两份怎么合并；分不出先后时以 a 为准
+const MERGE = {
+  wrong: (a, b) => mergeMap(a, b, Store.deleted().wrong),
+  star: (a, b) => mergeMap(a, b, Store.deleted().star),
+  deleted: (a, b) => mergeDeleted(a, b),
+  paper: (a, b) => mergePaper(a, b),
+  paperHistory: (a, b) => mergePaperHistory(a, b),
+  drillHistory: (a, b) => mergeDrillHistory(a, b),
+  prefs: (a, b) => mergePrefs(a, b),
+  runs: (a, b) => mergeRuns(a, b),
+  runsGone: (a, b) => mergeGone(a, b),
+  resetAt: (a, b) => Math.max(a || 0, b || 0),
+};
+const mergeKind = (kind, a, b) => (a == null ? b : b == null ? a : MERGE[kind] ? MERGE[kind](a, b) : a);
 
-/* 作答日志：平时整份放 localStorage；超过 LOG_INLINE_MAX 后完整日志转存 IndexedDB，
-   localStorage 只留最近 LOG_TAIL 条，避免写满后静默丢记录。对外读写的格式不变。 */
-const LOG_CAP = 30000;
-const LOG_INLINE_MAX = 1800000;   // 字符数；Safari 的上限约 250 万字符，要给其他数据留空间
-const LOG_TAIL = 1000;
 const Archive = {
   get ok() { return typeof indexedDB !== 'undefined' && !!indexedDB; },
   _db: null,
@@ -130,86 +145,296 @@ const Archive = {
     this._db.catch(() => { this._db = null; });
     return this._db;
   },
+  // 等事务真正提交才算成功；浏览器迟迟不回应时按失败处理，不能一直卡住
   async tx(mode, fn) {
-    const db = await this.open();
-    return new Promise((res, rej) => {
-      const t = db.transaction('kv', mode), out = {};
-      fn(t.objectStore('kv'), out);
-      t.oncomplete = () => res(out.v);
-      t.onerror = t.onabort = () => rej(t.error || new Error('IndexedDB 写入失败'));
-    });
+    if (!this.ok) throw new Error('IndexedDB 不可用');
+    let timer;
+    const late = new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('IndexedDB 没有响应')), 15000); });
+    const run = async again => {
+      const db = await this.open();
+      let t;
+      try { t = db.transaction('kv', mode); }
+      catch (e) { this._db = null; if (again) return run(false); throw e; }   // 连接被系统断开过，重连一次
+      return new Promise((res, rej) => {
+        const out = {};
+        t.oncomplete = () => res(out.v);
+        t.onerror = t.onabort = () => rej(t.error || new Error('IndexedDB 写入失败'));
+        fn(t.objectStore('kv'), out);
+      });
+    };
+    try { return await Promise.race([run(true), late]); } finally { clearTimeout(timer); }
   },
   get(k) { return this.tx('readonly', (s, o) => { const q = s.get(k); q.onsuccess = () => { o.v = q.result; }; }); },
-  // 与已存的合并后再写，避免两个标签页互相覆盖
-  mergeLog(k, arr) {
+  // 在同一个事务里读出、改、写回，避免两个标签页互相覆盖
+  update(k, fn) {
     return this.tx('readwrite', s => {
       const q = s.get(k);
-      q.onsuccess = () => s.put(Array.isArray(q.result) ? mergeLogs(arr, q.result) : arr, k);
+      q.onsuccess = () => { const v = fn(q.result); if (v == null) s.delete(k); else s.put(v, k); };
     });
   },
   del(k) { return this.tx('readwrite', s => { s.delete(k); }); },
 };
-const LogBook = {
-  cache: null,      // { ns, raw, arr }
-  putting: null,
-  pending: false,
-  raw() { try { return localStorage.getItem(LS.key('log')); } catch (e) { return null; } },
-  over() { return !!LS.get('logOver', 0); },
-  read() {
-    const ns = NS.cur, raw = this.raw(), c = this.cache;
-    if (c && c.ns === ns && c.raw === raw) return c.arr;
-    let arr = [];
-    try { arr = raw ? JSON.parse(raw) : []; } catch (e) {}
-    if (!Array.isArray(arr)) arr = [];
-    if (c && c.ns === ns && this.over()) arr = mergeLogs(c.arr, arr);
-    this.cache = { ns, raw, arr };
-    return arr;
-  },
-  write(arr) {
-    const ns = NS.cur;
-    let saved = false;
-    if (this.over()) saved = LS.setText('log', JSON.stringify(arr.slice(-LOG_TAIL)));
-    else {
-      const text = JSON.stringify(arr);
-      try { localStorage.setItem(LS.key('log'), text); saved = true; } catch (e) {}
-      if (saved && text.length <= LOG_INLINE_MAX) { this.cache = { ns, raw: text, arr }; return true; }
+
+/* 没写进 localStorage 的值：读取时以它为准，先存一份到 IndexedDB，再腾空间写回 */
+const Held = {
+  map: new Map(),   // 完整键名 -> { kind, ns, text, base, t }，base 是写失败时 localStorage 里的原文
+  saved: true,      // 当前这些值是否都已在 IndexedDB 里
+  busy: null, again: false, after: [],
+  text(key) {
+    const h = this.map.get(key), raw = rawGet(key);
+    if (!h) return raw;
+    if (raw !== h.base) {        // 这期间别的标签页改过
+      if (raw === null && Number(rawGet('xc' + h.ns + '.resetAt')) > h.t) { this.map.delete(key); return null; }
+      if (raw !== null) h.text = JSON.stringify(mergeKind(h.kind, parseJson(h.text, null), parseJson(raw, null)));
+      h.base = raw;
     }
-    this.cache = { ns, raw: this.raw(), arr };   // 没写进 localStorage 的也先留在内存里
-    if (!Archive.ok) { if (!saved) warnStorage(); return saved; }
-    this.archive();
+    return h.text;
+  },
+  add(kind, key, text) {
+    this.map.set(key, { kind, ns: NS.cur, text, base: rawGet(key), t: Date.now() });
+    this.saved = false;
+    this.rescue();
+  },
+  flush() {
+    const done = [];
+    for (const [key, h] of [...this.map]) {
+      if (h.ns !== NS.cur) continue;
+      const text = this.text(key);
+      if (!this.map.has(key)) { done.push(key); continue; }
+      if (rawSet(key, text)) { this.map.delete(key); Tabs.wrote(h.kind, key, text); done.push(key); }
+    }
+    return done;
+  },
+  rescue() {
+    if (this.busy) { this.again = true; return this.busy; }
+    this.busy = (async () => {
+      do {
+        this.again = false;
+        const mine = Object.fromEntries([...this.map].map(([key, h]) => [key, { kind: h.kind, ns: h.ns, text: h.text, t: h.t }]));
+        try {
+          await Archive.update('held', old => {
+            const all = { ...old };
+            for (const [key, x] of Object.entries(mine)) {
+              const o = all[key];
+              all[key] = o ? { ...x, text: JSON.stringify(mergeKind(x.kind, parseJson(x.text, null), parseJson(o.text, null))) } : x;
+            }
+            return all;
+          });
+          this.saved = !this.again;
+        } catch (e) { this.saved = false; console.warn('转存失败', e); }
+        await LogBook.archive();
+        const done = this.flush();
+        if (done.length && this.saved) await this.forget(done).catch(() => {});
+      } while (this.again && this.map.size);
+      if (!this.map.size) this.saved = true;
+    })().finally(() => { this.busy = null; storageChanged(); });
+    return this.busy;
+  },
+  forget(keys) {
+    return Archive.update('held', old => {
+      const all = { ...old };
+      keys.forEach(k => { delete all[k]; });
+      return Object.keys(all).length ? all : null;
+    });
+  },
+  // 上次没来得及写回的值
+  async load() {
+    if (!Archive.ok) return;
+    let all;
+    try { all = await Archive.get('held'); } catch (e) { return; }
+    for (const [key, x] of Object.entries(all || {})) {
+      if (x.ns !== NS.cur) continue;
+      if (Number(rawGet('xc' + x.ns + '.resetAt')) > x.t) continue;
+      this.map.set(key, { ...x, base: undefined });
+    }
+    const done = this.flush();
+    if (done.length) await this.forget(done).catch(() => {});
+    if (this.map.size) this.rescue();
+  },
+  clear() { this.map.clear(); this.after = []; if (Archive.ok) return Archive.del('held').catch(() => {}); },
+};
+// 刚写下的内容都已存进 localStorage 或 IndexedDB 才返回 true
+const storageSafe = () => !LogBook.extra.length && (!Held.map.size || (Held.saved && !Held.busy));
+async function settled() {
+  while (LogBook.putting || Held.busy) await (LogBook.putting || Held.busy);
+  return storageSafe();
+}
+// 存不下时一直显示提示，直到真的存下为止
+function storageChanged() {
+  const bad = !storageSafe() && !LogBook.putting && !Held.busy;
+  if (storageSafe()) { const f = Held.after; Held.after = []; f.forEach(x => x()); }
+  let el = $('#storeWarn');
+  if (!bad) { if (el && storageSafe()) { el.remove(); document.body.classList.remove('store-bad'); } return; }
+  if (el || !document.body) return;
+  el = document.createElement('div');
+  el.id = 'storeWarn'; el.className = 'store-warn';
+  el.setAttribute('role', 'alert');
+  el.innerHTML = '<span>本机空间不足，最近的记录还没有存进这台设备，关掉页面就会丢。请先导出备份。</span><button class="btn sm primary" data-export>导出备份</button><button class="btn sm" data-retry>重试保存</button>';
+  $('[data-export]', el).onclick = () => { GhSync.exportJson(); toast('已导出备份'); };
+  $('[data-retry]', el).onclick = async () => { LogBook.retry(); await Held.rescue(); toast(await settled() ? '已保存到本机' : '还是存不下，请先导出备份'); };
+  document.body.appendChild(el);
+  document.body.classList.add('store-bad');
+}
+
+/* 两个标签页几乎同时写同一个键时，后写的可能没看到先写的。
+   收到对方的写入通知后核对：自己刚写的内容若不见了，就合并后补回去。 */
+const Tabs = {
+  recent: new Map(),
+  onChange: null,       // 做题页在这里接收其他标签页的进度
+  wrote(kind, key, text) { if (MERGE[kind]) this.recent.set(key, { kind, text, t: Date.now() }); },
+  // 上次写完后别的标签页又写过：我上次写的可能被它盖掉了，这次写入时一起补回
+  keep(kind, key, text) {
+    const r = this.recent.get(key), raw = r && rawGet(key);
+    if (!r || raw === null || raw === r.text || Date.now() - r.t > 5000 || resetAt() > r.t) return text;
+    const v = parseJson(text, null), m = mergeKind(kind, v, parseJson(r.text, null));
+    return canon(m) === canon(v) ? text : JSON.stringify(m);
+  },
+  onStorage(e) {
+    if (e.key === LS.key('log')) { LogBook.onStorage(); return; }
+    if (e.key === LS.key('logOver')) { LogBook.load(); return; }
+    const r = e.key && this.recent.get(e.key);
+    if (r && e.key === LS.key(r.kind) && e.newValue !== null && e.newValue !== r.text && Date.now() - r.t < 5000 && resetAt() <= r.t) {
+      const now = LS.get(r.kind, null);
+      if (now != null) { const m = mergeKind(r.kind, now, parseJson(r.text, null)); if (canon(m) !== canon(now)) LS.set(r.kind, m); }
+    }
+    if (this.onChange && ['runs', 'runsGone', 'paper', 'resetAt'].some(k => e.key === LS.key(k))) this.onChange();
+  },
+};
+
+/* 作答日志：平时整份放 localStorage；太长或写不下时，完整日志转存 IndexedDB，
+   localStorage 只留最近 LOG_TAIL 条和还没转存的。条数不设上限。对外读写的格式不变。 */
+const LOG_INLINE_MAX = 1800000;   // 字符数；Safari 的上限约 250 万字符，要给其他数据留空间
+const LOG_TAIL = 1000;
+const logKey = r => String(r.id != null ? r.id : r.qid) + '|' + String(r.t ?? r.ts ?? 0);
+const LogBook = {
+  cache: null,      // { ns, raw, local, arr }：local 是 localStorage 里的那段，arr 是完整的
+  putting: null, pending: false, epoch: 0,
+  extra: [],        // 只在内存里、还没存进任何地方的
+  recent: [],
+  raw() { return rawGet(LS.key('log')); },
+  over() { return !!LS.get('logOver', 0); },
+  overlap(a, b) { const set = new Set(b.map(logKey)); return a.some(r => set.has(logKey(r))); },
+  sync() {
+    const ns = NS.cur, raw = this.raw(), c = this.cache;
+    if (c && c.ns === ns && c.raw === raw) return c;
+    let local = parseJson(raw, []);
+    local = Array.isArray(local) ? local.filter(r => r && typeof r === 'object') : [];
+    let arr = local;
+    if (c && c.ns === ns) {       // 别的标签页改过：和手上的对得上就合并，对不上说明那边清空了
+      const same = raw !== null && this.overlap(local, c.arr);
+      if (!same) { const at = resetAt(); this.extra = this.extra.filter(r => (r.t || 0) > at); }
+      const keep = same ? c.arr : this.extra;
+      if (keep.length) arr = mergeLogs(local, keep);
+    } else this.extra = [];
+    this.cache = { ns, raw, local, arr };
+    return this.cache;
+  },
+  read() { return this.sync().arr; },
+  put(local, arr) {
+    const text = JSON.stringify(local);
+    if (!rawSet(LS.key('log'), text)) return false;
+    this.cache = { ns: NS.cur, raw: text, local, arr };
     return true;
+  },
+  append(recs) {
+    const c = this.sync(), have = new Set(c.arr.map(logKey));
+    recs = recs.filter(r => !have.has(logKey(r)));
+    if (!recs.length) return;
+    const now = Date.now();
+    this.recent = this.recent.filter(x => now - x.at < 5000).concat(recs.map(r => ({ r, at: now })));
+    const local = c.local.concat(recs), arr = c.arr.concat(recs);
+    if (this.put(local, arr)) {
+      if (this.cache.raw.length > LOG_INLINE_MAX || (this.over() && local.length > 2 * LOG_TAIL)) this.archive();
+    } else {
+      c.arr = arr;
+      this.extra = this.extra.concat(recs);
+      this.archive();
+    }
+  },
+  // 并入一批外来的记录，只增不减
+  merge(list) {
+    const c = this.sync(), have = new Map(c.arr.map(r => [logKey(r), Object.keys(r).length]));
+    const add = (Array.isArray(list) ? list : []).filter(r => r && typeof r === 'object' && !((have.get(logKey(r)) || 0) >= Object.keys(r).length));
+    if (!add.length) return;
+    const arr = mergeLogs(c.arr, add);
+    if (!this.over() && c.local.length === c.arr.length && (!Archive.ok || JSON.stringify(arr).length <= LOG_INLINE_MAX) && this.put(arr, arr)) return;
+    c.arr = arr;
+    this.extra = this.extra.concat(add);
+    this.archive();
   },
   archive() {
     if (this.putting) { this.pending = true; return this.putting; }
-    const ns = NS.cur, c = this.cache;
-    if (!c || c.ns !== ns) return Promise.resolve();
-    this.putting = Archive.mergeLog('log' + ns, c.arr).then(() => {
-      if (NS.cur !== ns || !this.cache || this.cache.ns !== ns) return;
-      const full = this.cache.arr, tail = JSON.stringify(full.slice(-LOG_TAIL));
-      // 先立标记再截短：中途被杀掉也不会把尾巴当成全部
-      if (LS.set('logOver', 1) && LS.setText('log', tail)) this.cache = { ns, raw: tail, arr: full };
-    }).catch(e => { console.warn('日志归档失败', e); warnStorage(); }).then(() => {
+    const ns = NS.cur, epoch = this.epoch, at = resetAt(), arr = this.sync().arr.slice(), extra = new Set(this.extra);
+    this.putting = (async () => {
+      await Archive.update('log' + ns, old => (Array.isArray(old) ? mergeLogs(arr, old) : arr));
+      if (this.epoch !== epoch || NS.cur !== ns) return;
+      if (resetAt() !== at) { await Archive.del('log' + ns); return; }      // 转存途中别的标签页清空了
+      this.extra = this.extra.filter(r => !extra.has(r));
+      const c = this.sync(), n = c.arr.length;
+      if (n <= LOG_TAIL) return;
+      // 确认存好后才截短；转存期间新增的还没进归档，要留下
+      const done = new Set(arr.map(logKey));
+      if (this.put(c.arr.filter((r, i) => i >= n - LOG_TAIL || !done.has(logKey(r))), c.arr)) {
+        this.extra = [];
+        rawSet(LS.key('logOver'), String(Date.now()));
+      }
+    })().catch(e => { console.warn('日志转存失败', e); }).then(() => {
       this.putting = null;
       if (this.pending) { this.pending = false; return this.archive(); }
+      storageChanged();
     });
     return this.putting;
   },
+  // 有内容还只在内存里：先试着直接写进 localStorage
+  retry() {
+    if (!this.extra.length) return;
+    const c = this.sync();
+    if (this.put(mergeLogs(c.local, this.extra), c.arr)) this.extra = [];
+    else this.archive();
+  },
+  onStorage() {
+    const c = this.sync(), now = Date.now(), at = resetAt();
+    this.recent = this.recent.filter(x => now - x.at < 5000 && x.at > at);
+    if (!this.recent.length || c.raw === null) return;
+    const have = new Set(c.local.map(logKey)), miss = this.recent.map(x => x.r).filter(r => !have.has(logKey(r)));
+    if (miss.length) this.put(c.local.concat(miss), mergeLogs(c.arr, miss));
+  },
   async load() {
-    if (!Archive.ok || !this.over()) return;
-    const ns = NS.cur;
+    if (!Archive.ok) return;
+    const ns = NS.cur, epoch = this.epoch;
     try {
       const old = await Archive.get('log' + ns);
-      if (NS.cur !== ns || !Array.isArray(old)) return;
-      const arr = mergeLogs(this.read(), old);
-      this.cache = { ns, raw: this.raw(), arr };
+      if (NS.cur !== ns || this.epoch !== epoch || !Array.isArray(old) || !old.length) return;
+      const c = this.sync();
+      // 截短后留下的那段一定和归档有重合。标记还在却毫无重合，说明是不认识归档的旧版清空过：
+      // 归档不再并入，但改名留底，不删
+      if (this.over() && !this.overlap(c.local, old)) {
+        await Archive.update('logbak' + ns, b => (Array.isArray(b) ? mergeLogs(b, old) : old));
+        await Archive.del('log' + ns);
+        LS.del('logOver');
+        return;
+      }
+      c.arr = mergeLogs(c.arr, old);
     } catch (e) { console.warn('读取日志归档失败', e); }
   },
-  clear(ns = NS.cur) {
+  async clear(ns = NS.cur) {
+    this.epoch++;
     LS.delRaw(ns, 'log'); LS.delRaw(ns, 'logOver');
     if (this.cache && this.cache.ns === ns) this.cache = null;
-    if (Archive.ok) Archive.del('log' + ns).catch(() => {});
+    if (ns === NS.cur) { this.extra = []; this.recent = []; }
+    while (this.putting) await this.putting;
+    if (!Archive.ok) return;
+    try { await Archive.del('log' + ns); await Archive.del('logbak' + ns); } catch (e) {}
   },
 };
+// 打开页面时：取回归档和上次没写进去的值；空间快满就先把日志转存走，再开始用
+async function openStore() {
+  await LogBook.load();
+  await Held.load();
+  const key = LS.key('probe'), room = rawSet(key, '0'.repeat(200000));
+  try { localStorage.removeItem(key); } catch (e) {}
+  if (!room || (LogBook.sync().raw || '').length > LOG_INLINE_MAX) await LogBook.archive();
+}
 
 // 首次登录时，把登录前攒在本机的记录迁移到该账号名下（仅当账号里还没有数据）
 function migrateGuestToUser(name) {
@@ -220,20 +445,19 @@ function migrateGuestToUser(name) {
     const cur = LS.getRaw(ns, k);
     const empty = cur == null || (Array.isArray(cur) ? cur.length === 0 : (typeof cur === 'object' ? Object.keys(cur).length === 0 : false));
     if (!empty) continue;
-    try { localStorage.setItem('xc' + ns + '.' + k, JSON.stringify(g)); } catch (e) {}
-    LS.delRaw('', k);
+    if (rawSet('xc' + ns + '.' + k, JSON.stringify(g))) LS.delRaw('', k);   // 没写成就留在原处
   }
 }
 // 日志可能已转存 IndexedDB，不能直接搬 localStorage 里的那一段
 async function enterUser(name) {
+  await settled();
   const guest = NS.cur === '' ? Store.log() : [];
   migrateGuestToUser(name);
   setNs(name);
-  await LogBook.load();
-  if (guest.length && !Store.log().length && Store.setLog(guest)) {
-    while (LogBook.putting) await LogBook.putting;
-    if (Store.log().length >= guest.length) LogBook.clear('');
-  }
+  await openStore();
+  if (!guest.length || Store.log().length) return;
+  Store.setLog(guest);
+  if (await settled() && Store.log().length >= guest.length) await LogBook.clear('');
 }
 function buildLogEntry(q, loc, pick, ok, sec, mode, pid, ts = Date.now()) {
   const safeSec = Math.max(0, Math.min(MAX_Q_SEC, Math.round(Number(sec) || 0)));
@@ -262,7 +486,7 @@ const Store = {
   wrong: () => LS.get('wrong', {}),
   star: () => LS.get('star', {}),
   log: () => LogBook.read(),
-  setLog: arr => LogBook.write(arr),
+  setLog: arr => LogBook.merge(arr),
   paperP: () => LS.get('paper', {}),
   paperHistory: () => {
     const h = LS.get('paperHistory', []);
@@ -308,7 +532,7 @@ const Store = {
   addLog(rec) { Store.addLogs([rec]); },
   addLogs(recs) {
     if (!recs.length) return;
-    Store.setLog([...Store.log(), ...recs].slice(-LOG_CAP));
+    LogBook.append(recs);
     Sync.touch();
   },
   addPaperHistory(entry) {
@@ -343,9 +567,9 @@ const Store = {
         Sync.touch();
         return false;
       }
+      Store.markDeleted('wrong', q.id, Date.now());   // 先留删除凭证再删，别的标签页才不会补回来
       delete w[q.id];
       LS.set('wrong', w);
-      Store.markDeleted('wrong', q.id, Date.now());
       Sync.touch();
       return true;
     }
@@ -357,10 +581,10 @@ const Store = {
     if (!w[k]) return false;
     const next = { ...w[k], t: Date.now() };
     if (reason) next.reason = String(reason);
-    else delete next.reason;
+    else if (next.reason) next.reason = '';    // 留空串而不是删掉，合并时旧的错因才不会又补回来
     if (note !== undefined) {
       if (note) next.note = String(note);
-      else delete next.note;
+      else if (next.note) next.note = '';
     }
     w[k] = next;
     LS.set('wrong', w);
@@ -370,9 +594,9 @@ const Store = {
   toggleStar(q, loc) {
     const s = Store.star();
     if (s[q.id]) {
+      Store.markDeleted('star', q.id, Date.now());
       delete s[q.id];
       LS.set('star', s);
-      Store.markDeleted('star', q.id, Date.now());
       Sync.touch();
       return false;
     }
@@ -399,7 +623,7 @@ const Auth = {
       this.server = true;
       this.user = (d && d.user) || null;
       setNs(this.user ? this.user.name : '');
-      if (this.user) { await LogBook.load(); await Sync.afterLogin(true); }
+      if (this.user) { await openStore(); await Sync.afterLogin(true); }
     } catch (e) { this.server = false; setNs(''); }
   },
 
@@ -493,11 +717,9 @@ const Sync = {
   async afterLogin(silent) {
     const remote = await this.pull();
     if (remote && (remote.wrong || remote.star || remote.log)) {
-      const lw = Store.wrong(), ls = Store.star(), ll = Store.log();
-      const nw = mergeMap(lw, remote.wrong);
-      const ns = mergeMap(ls, remote.star);
-      const nl = mergeLogs(ll, remote.log);
-      LS.set('wrong', nw); LS.set('star', ns); Store.setLog(nl);
+      LS.set('wrong', mergeKind('wrong', Store.wrong(), remote.wrong));
+      LS.set('star', mergeKind('star', Store.star(), remote.star));
+      Store.setLog(remote.log);
     }
     await this.push();
     syncNav();
@@ -590,8 +812,7 @@ function mergeLogs(local, remote) {
     out.push(r);
   }
   out.sort((a, b) => (a.t ?? a.ts ?? 0) - (b.t ?? b.ts ?? 0));
-  const cap = Math.max(LOG_CAP, rArr.length);
-  return out.length > cap ? out.slice(-cap) : out;
+  return out;
 }
 
 function normalizePrefs(raw, legacyLastPaper) {
@@ -630,7 +851,7 @@ function mergeDrillHistory(local, remote) {
   for (const r of [...lArr, ...rArr]) {
     if (!r || typeof r !== 'object') continue;
     const ts = Number(r.ts) || 0;
-    const key = String(r.mode || 'drill') + '|' + String(r.title || '') + '|' + String(ts);
+    const key = r.rid ? 'rid|' + r.rid : String(r.mode || 'drill') + '|' + String(r.title || '') + '|' + String(ts);
     if (idxMap.has(key)) {
       const pos = idxMap.get(key);
       if (Object.keys(r).length > Object.keys(out[pos]).length) out[pos] = r;
@@ -763,22 +984,92 @@ function buildSummary(snap) {
   };
 }
 
+/* 一次作答（专项或套卷）的两份进度怎么合并。
+   at[题序] 是该题最后一次改答案的时间，at['m'+题序] 是存疑标记的；nav 是最后翻页的时间；
+   ts 只在作答、标记、交卷时变；rs 是点「重新开始」的时间。旧记录没有这些字段，按 ts 算。 */
+const cellAt = (r, k, has) => Number(r.at && r.at[k]) || (has ? Number(r.ts) || 0 : 0);
+function mergeAttempt(a, b) {
+  const [old, nw] = (b.ts || 0) > (a.ts || 0) ? [a, b] : [b, a];
+  const out = { ...old, ...nw, ans: {}, judged: {}, res: {}, qSec: {}, mark: {}, at: {} };
+  const keys = f => new Set([...Object.keys(a[f] || {}), ...Object.keys(b[f] || {})]);
+  for (const i of new Set([...keys('ans'), ...keys('judged')])) {
+    const side = r => { const v = (r.ans || {})[i] || ''; return { r, v, j: !!(r.judged || {})[i], t: cellAt(r, i, v) }; };
+    const x = side(a), y = side(b);
+    const win = x.j !== y.j ? (x.j ? x : y) : x.t !== y.t ? (x.t > y.t ? x : y) : x.v || !y.v ? x : y;
+    if (win.v || win.t) out.ans[i] = win.v;
+    if (win.j) { out.judged[i] = win.r.judged[i]; if (win.r.res && i in win.r.res) out.res[i] = win.r.res[i]; }
+    if (win.t) out.at[i] = win.t;
+  }
+  for (const i of new Set([...keys('mark'), ...[...keys('at')].filter(k => k[0] === 'm').map(k => k.slice(1))])) {
+    const [x, y] = [a, b].map(r => { const v = (r.mark || {})[i]; return { v, t: cellAt(r, 'm' + i, v) }; });
+    const win = x.t !== y.t ? (x.t > y.t ? x : y) : x.v ? x : y;
+    if (win.v) out.mark[i] = win.v;
+    if (win.t) out.at['m' + i] = win.t;
+  }
+  for (const i of keys('qSec')) out.qSec[i] = Math.max(Number((a.qSec || {})[i]) || 0, Number((b.qSec || {})[i]) || 0);
+  const pos = r => Number(r.nav) || Number(r.ts) || 0, pa = pos(a), pb = pos(b);
+  out.idx = pa !== pb ? (pa > pb ? a : b).idx || 0 : Math.max(a.idx || 0, b.idx || 0);
+  if (a.nav || b.nav) out.nav = Math.max(a.nav || 0, b.nav || 0);
+  out.t0 = Math.min(a.t0 || b.t0 || 0, b.t0 || a.t0 || 0);
+  if (a.over || b.over) out.over = true;
+  return out;
+}
+const recEmpty = r => !r.done && !r.rs && !Object.values(r.ans || {}).some(Boolean) && !Object.keys(r.mark || {}).length && !Object.keys(r.at || {}).length;
+// 只留重新开始之后作答的题
+function sinceRestart(r, G) {
+  const keep = (k, has) => (Number(r.at && r.at[k]) || (has ? Number(r.t0) || 0 : 0)) >= G;
+  const out = { ...r, t0: Math.max(G, r.t0 || 0), at: {}, mark: {} };
+  const ids = Object.keys(r.ans || {}).filter(i => keep(i, true));
+  for (const f of ['ans', 'judged', 'res', 'qSec']) out[f] = Object.fromEntries(ids.filter(i => i in (r[f] || {})).map(i => [i, r[f][i]]));
+  for (const i of Object.keys(r.mark || {})) if (keep('m' + i, true)) out.mark[i] = r.mark[i];
+  for (const [k, t] of Object.entries(r.at || {})) if (t >= G) out.at[k] = t;
+  return out;
+}
+/* 套卷进度：
+   - 没作答也没标记的空记录，不会盖掉有内容的。
+   - 一边已交卷、一边没交：保持已交卷。例外是没交的那份是交卷之后新开的一轮，或「重新开始」晚于已交那一轮的开始。
+   - 都没交：以较晚一次「重新开始」为界，之前的答案不再并入；其余逐题取最后一次作答。 */
+function mergePaperRec(a, b) {
+  if (!a || !b) return a || b;
+  if (recEmpty(a) !== recEmpty(b)) return recEmpty(a) ? b : a;
+  if (a.done && b.done) {
+    const d = (b.ts || 0) - (a.ts || 0), n = r => Object.values(r.ans || {}).filter(Boolean).length;
+    return d > 0 || (!d && n(b) > n(a)) ? b : a;
+  }
+  if (a.done || b.done) {
+    const [D, U] = a.done ? [a, b] : [b, a], began = Math.max(U.t0 || 0, U.rs || 0);
+    const newRound = began > (D.ts || 0) || (U.rs && (D.rs || 0) < U.rs && (D.t0 || 0) < U.rs);
+    return newRound ? U : D;
+  }
+  if (canon(a) === canon(b)) return a;
+  const G = Math.max(a.rs || 0, b.rs || 0);
+  if (!G) return mergeAttempt(a, b);
+  const x = (a.rs || 0) < G ? sinceRestart(a, G) : a, y = (b.rs || 0) < G ? sinceRestart(b, G) : b;
+  const out = mergeAttempt(x, y);
+  out.rs = G; out.t0 = Math.max(out.t0, G);
+  if ((a.rs || 0) !== (b.rs || 0)) {      // 倒计时设置跟着新一轮走
+    const lead = a.rs === G ? a : b;
+    delete out.limit; delete out.over;
+    if (lead.limit) { out.limit = lead.limit; out.over = !!lead.over; }
+  }
+  return out;
+}
 function mergePaper(local, remote) {
   const out = {};
-  for (const [k, v] of Object.entries(local || {})) {
-    if (v && typeof v === 'object') out[k] = v;
+  for (const [k, v] of [...Object.entries(local || {}), ...Object.entries(remote || {})]) {
+    if (v && typeof v === 'object') out[k] = out[k] ? mergePaperRec(out[k], v) : v;
   }
-  for (const [k, v] of Object.entries(remote || {})) {
-    if (!v || typeof v !== 'object') continue;
-    const cur = out[k];
-    if (!cur) { out[k] = v; continue; }
-    const vt = v.ts || 0, ct = cur.ts || 0;
-    if (vt > ct) { out[k] = v; continue; }
-    if (vt === ct) {
-      const vn = Object.values(v.ans || {}).filter(Boolean).length;
-      const cn = Object.values(cur.ans || {}).filter(Boolean).length;
-      if ((v.done && !cur.done) || vn > cn) out[k] = v;
-    }
+  return out;
+}
+const mergeGone = (a, b) => {
+  const out = { ...a };
+  for (const [k, t] of Object.entries(b || {})) out[k] = Math.max(t || 0, out[k] || 0);
+  return Object.fromEntries(Object.entries(out).sort((x, y) => y[1] - x[1]).slice(0, 300));
+};
+function mergeRuns(a, b) {
+  const gone = LS.get('runsGone', {}), out = {};
+  for (const [k, v] of [...Object.entries(a || {}), ...Object.entries(b || {})]) {
+    if (v && typeof v === 'object' && !gone[k]) out[k] = out[k] ? mergeAttempt(out[k], v) : v;
   }
   return out;
 }
@@ -900,11 +1191,13 @@ const GhSync = {
   lastAutoAt: 0,
   batchCount: 0,
   pendingAuto: false,
+  pendingNow: false,    // 上传期间交了卷，这次传完要马上再传
+  unsaved: null,        // 没写进 localStorage 的配置
+  freeing: false,
 
   cfg() {
     try {
-      const raw = localStorage.getItem(GH_CFG_KEY);
-      const parsed = raw ? JSON.parse(raw) : {};
+      const parsed = this.unsaved || parseJson(localStorage.getItem(GH_CFG_KEY), {});
       return { ...GH_DEFAULTS, ...(parsed && typeof parsed === 'object' ? parsed : {}) };
     } catch (e) {
       return { ...GH_DEFAULTS };
@@ -913,7 +1206,12 @@ const GhSync = {
 
   save(patch) {
     const next = { ...this.cfg(), ...patch };
-    try { localStorage.setItem(GH_CFG_KEY, JSON.stringify(next)); } catch (e) {}
+    // 空间不足时先在内存里用着（Token 只放 localStorage，不转存别处），腾出空间后再写
+    this.unsaved = rawSet(GH_CFG_KEY, JSON.stringify(next)) ? null : next;
+    if (this.unsaved && !this.freeing) {
+      this.freeing = true;
+      LogBook.archive().then(() => { this.freeing = false; if (this.unsaved && rawSet(GH_CFG_KEY, JSON.stringify(this.unsaved))) this.unsaved = null; });
+    }
     return next;
   },
 
@@ -948,6 +1246,7 @@ const GhSync = {
   scheduleAutoSync(reason, opts = {}) {
     if (!this.canAutoSync()) return false;
     const immediate = !!opts.immediate;
+    if (immediate) this.pendingNow = true;
     const now = Date.now();
     const waitCooldown = immediate ? 0 : Math.max(0, AUTO_SYNC_COOLDOWN_MS - (now - this.lastAutoAt));
     const delay = Math.max(AUTO_SYNC_DEBOUNCE_MS, waitCooldown);
@@ -986,7 +1285,7 @@ const GhSync = {
     }
     if (this.pendingAuto) {
       this.pendingAuto = false;
-      if (this.cfg().dirty > 0) this.scheduleAutoSync('pending');
+      if (this.cfg().dirty > 0 && !this.autoTimer) this.scheduleAutoSync('pending', { immediate: this.pendingNow });
     }
     return res;
   },
@@ -1117,56 +1416,47 @@ const GhSync = {
     return base;
   },
 
+  // 本机现在的数据与外来数据合并
   computeMerged(remote) {
     const local = this.localSnapshot();
     if (!remote) return local;
     const mergedDel = mergeDeleted(local.deleted, remote.deleted);
     const nw = mergeMap(local.wrong, remote.wrong, mergedDel.wrong);
     const ns = mergeMap(local.star, remote.star, mergedDel.star);
-    const nl = mergeLogs(local.log, remote.log);
-    const np = mergePaper(local.paper, remote.paper);
-    const nph = mergePaperHistory(local.paperHistory, remote.paperHistory);
-    const ndh = mergeDrillHistory(local.drillHistory, remote.drillHistory);
-    const nprefs = mergePrefs(local.prefs, remote.prefs);
-    const nd = {
-      wrong: pruneDeleted(mergedDel.wrong, nw),
-      star: pruneDeleted(mergedDel.star, ns),
-    };
     const out = {
       schemaVersion: 2,
       updatedAt: new Date().toISOString(),
       wrong: nw,
       star: ns,
-      log: nl,
-      paper: np,
-      paperHistory: nph,
-      drillHistory: ndh,
-      prefs: nprefs,
-      deleted: nd,
+      log: mergeLogs(local.log, remote.log),
+      paper: mergePaper(local.paper, remote.paper),
+      paperHistory: mergePaperHistory(local.paperHistory, remote.paperHistory),
+      drillHistory: mergeDrillHistory(local.drillHistory, remote.drillHistory),
+      prefs: mergePrefs(local.prefs, remote.prefs),
+      deleted: {
+        wrong: pruneDeleted(mergedDel.wrong, nw),
+        star: pruneDeleted(mergedDel.star, ns),
+      },
     };
     out.summary = buildSummary(out);
     return out;
   },
 
-  applySnapshotToLocal(snap) {
-    LS.set('wrong', snap.wrong || {});
-    LS.set('star', snap.star || {});
-    Store.setLog(Array.isArray(snap.log) ? snap.log : []);
-    LS.set('paper', snap.paper || {});
-    LS.set('paperHistory', Array.isArray(snap.paperHistory) ? snap.paperHistory : []);
-    LS.set('drillHistory', Array.isArray(snap.drillHistory) ? snap.drillHistory : []);
-    const nprefs = normalizePrefs(snap.prefs, null);
-    LS.set('prefs', nprefs);
-    if (nprefs.lastPaper && nprefs.lastPaper.pid != null) {
-      LS.set('lastPaper', nprefs.lastPaper.pid);
-    }
-    LS.set('deleted', normalizeDeleted(snap.deleted));
-    return snap;
-  },
-
+  // 把外来数据并入本机。并的是此刻的本机数据，不是当初读的快照，所以上传期间新增的内容不会丢。
+  // 小的先写、日志最后写：日志大时会转存，不占其他数据的空间
   mergeIntoLocal(remote) {
-    const merged = this.computeMerged(remote);
-    return this.applySnapshotToLocal(merged);
+    const m = this.computeMerged(remote);
+    const put = (k, v) => { if (JSON.stringify(v) !== Held.text(LS.key(k))) LS.set(k, v); };
+    put('deleted', m.deleted);
+    put('wrong', m.wrong);
+    put('star', m.star);
+    put('paper', m.paper);
+    put('paperHistory', m.paperHistory);
+    put('drillHistory', m.drillHistory);
+    put('prefs', m.prefs);
+    if (m.prefs.lastPaper && m.prefs.lastPaper.pid != null) put('lastPaper', m.prefs.lastPaper.pid);
+    Store.setLog(m.log);
+    return m;
   },
 
   async fetchRemoteFile(t) {
@@ -1218,24 +1508,13 @@ const GhSync = {
     if (!rf.ok) return rf;
 
     const localSnap = this.localSnapshot();
+    const dirtyAt = this.cfg().dirty || 0, wiped = resetAt(), ns = NS.cur;   // 快照这一刻的状态
 
     // 2. 空缓存 / 远端非空安全保护：本地记录为空且远端已有记录时，直接拦截推送并恢复云端到本地
     if (rf.exists && rf.data && isRecordSetEmpty(localSnap) && !isRecordSetEmpty(rf.data)) {
-      const restored = {
-        schemaVersion: 2,
-        updatedAt: new Date().toISOString(),
-        wrong: { ...(rf.data.wrong || {}) },
-        star: { ...(rf.data.star || {}) },
-        log: Array.isArray(rf.data.log) ? rf.data.log.slice() : [],
-        paper: { ...(rf.data.paper || {}) },
-        paperHistory: Array.isArray(rf.data.paperHistory) ? rf.data.paperHistory.slice() : [],
-        drillHistory: Array.isArray(rf.data.drillHistory) ? rf.data.drillHistory.slice() : [],
-        prefs: normalizePrefs(rf.data.prefs, null),
-        deleted: normalizeDeleted(rf.data.deleted),
-      };
-      restored.summary = buildSummary(restored);
-      this.applySnapshotToLocal(restored);
-      this.save({ lastSyncAt: Date.now(), lastAction: 'restore', dirty: 0, verified: true });
+      const restored = this.mergeIntoLocal(rf.data);
+      if (!await settled()) return { ok: false, message: '云端记录已读到，但本机空间不足、没有全部存下，云端未改动。' };
+      this.save({ lastSyncAt: Date.now(), lastAction: 'restore', dirty: Math.max(0, (this.cfg().dirty || 0) - dirtyAt), verified: true });
       syncNav();
       return {
         ok: true,
@@ -1267,9 +1546,14 @@ const GhSync = {
     });
     if (!pr.ok) return { ok: false, message: pr.error || this.explainHttp(pr.status, pr.data, 'file') };
 
-    // 5. 推送成功后回写合并后的完整数据到本地，确保双端一致
-    this.applySnapshotToLocal(merged);
-    this.save({ lastSyncAt: now, lastAction: opts && opts.auto ? 'auto-push' : 'push', dirty: 0, verified: true });
+    // 5. 推送成功后与此刻的本机数据合并；上传期间新增的仍算待同步，接着再传。
+    //    上传期间清空过本机记录的，不再写回来
+    const same = NS.cur === ns && resetAt() === wiped;
+    if (same) { this.mergeIntoLocal(merged); await settled(); }
+    const left = Math.max(0, (this.cfg().dirty || 0) - dirtyAt), soon = this.pendingNow;
+    this.save({ lastSyncAt: now, lastAction: opts && opts.auto ? 'auto-push' : 'push', dirty: left, verified: true });
+    this.pendingNow = false;
+    if (same && left) this.scheduleAutoSync('during_push', { immediate: soon });
     syncNav();
     return {
       ok: true,
@@ -1289,7 +1573,10 @@ const GhSync = {
       return { ok: false, message: '远端文件缺少有效学习记录字段（wrong / star / log / paper）。' };
     }
     const merged = this.mergeIntoLocal(rf.data);
-    this.save({ lastSyncAt: Date.now(), lastAction: 'pull', dirty: 0, verified: true });
+    if (!await settled()) return { ok: false, message: '云端记录已读到，但本机空间不足、没有全部存下。请先导出备份再重试。' };
+    // 本机还有云端没有的内容时，仍算待同步
+    const extra = this.snapshotFingerprint(merged) !== this.snapshotFingerprint(rf.data);
+    this.save({ lastSyncAt: Date.now(), lastAction: 'pull', dirty: extra ? this.cfg().dirty || 0 : 0, verified: true });
     syncNav();
     return {
       ok: true,
@@ -1299,7 +1586,7 @@ const GhSync = {
 
   snapshotFingerprint(snap) {
     if (!snap || typeof snap !== 'object') return '';
-    return JSON.stringify({
+    return canon({
       wrong: snap.wrong || {},
       star: snap.star || {},
       log: Array.isArray(snap.log) ? snap.log : [],
@@ -1341,7 +1628,7 @@ const GhSync = {
       const safety = validateMergeSafety(rf.data, merged);
       if (!safety.ok) return { ok: false, skipped: true, silent: true };
       const changed = this.snapshotFingerprint(before) !== this.snapshotFingerprint(merged);
-      if (changed) this.applySnapshotToLocal(merged);
+      if (changed) { this.mergeIntoLocal(rf.data); await settled(); }
       this.save({ lastSyncAt: Date.now(), lastAction: 'auto-pull', verified: true });
       syncNav();
       if (changed && this.shouldRedrawAfterSilentPull()) {
@@ -1387,44 +1674,97 @@ const GhSync = {
 
 /* ---------------- 会话 ---------------- */
 let RUN = null, TIMER = null, LEAVE = null;
-const RUNS_MAX = 30;
 /* 没做完的专项存在本机 runs 里（不参与云同步），退出或关掉标签页后可以接着做。
-   sessionStorage 的 xc.run 只表示「这个标签页正在做哪一份」。 */
+   sessionStorage 的 xc.run 只表示「这个标签页正在做哪一份」。
+   做完或删掉的记在 runsGone 里，别的标签页手上的旧进度就不会把它带回来。 */
 const Runs = {
   all() { const r = LS.get('runs', {}); return r && typeof r === 'object' && !Array.isArray(r) ? r : {}; },
+  gone(id) { return !!LS.get('runsGone', {})[id]; },
+  // 没作答的不存；有作答的不限份数，不会被挤掉
   put(run) {
     const all = Runs.all();
-    all[run.id] = { ...run, ts: Date.now() };
-    const old = Object.values(all).sort((a, b) => b.ts - a.ts).slice(RUNS_MAX);
-    old.forEach(x => { delete all[x.id]; });
+    all[run.id] = run;
+    for (const [id, x] of Object.entries(all)) if (!x || !countAns(x.ans)) delete all[id];
     LS.set('runs', all);
   },
-  drop(id) { const all = Runs.all(); if (id in all) { delete all[id]; LS.set('runs', all); } },
+  drop(id) {
+    LS.set('runsGone', mergeGone(LS.get('runsGone', {}), { [id]: Date.now() }));
+    const all = Runs.all();
+    if (id in all) { delete all[id]; LS.set('runs', all); }
+  },
 };
 const isDrill = run => run.kind !== 'paper' && run.kind !== 'review';
-function saveRun() {
-  if (!RUN) return;
-  try { sessionStorage.setItem('xc.run', JSON.stringify(RUN)); } catch (e) {}
-  if (!isDrill(RUN) || RUN.done) return;
-  if (RUN.locs.length > 1 || RUN.ans[0]) Runs.put(RUN);   // 只点开看一眼的单题不留
+const paperRec = run => ({ ans: run.ans, judged: run.judged, res: run.res, qSec: run.qSec, mark: run.mark, t0: run.t0, idx: run.idx, done: !!run.done, ts: run.ts,
+  ...(run.limit ? { limit: run.limit, over: !!run.over } : {}), ...(run.rs ? { rs: run.rs } : {}), ...(run.done ? {} : { at: run.at, nav: run.nav }) });
+let GONE = null;     // 这份练习已在别处结束时：{ to, msg }
+/* 保存当前练习：先与已存的进度逐题合并，再写回，并把别处的新进度接到 RUN 上（各标签页的当前题号互不影响）。
+   touch 表示有作答、标记这类真正的改动；翻页和记时不算，不会让这份进度显得更新，也不触发同步。
+   返回 false 表示这份练习已在别处交卷、删除或清空，原因在 GONE 里，这时什么都不写。 */
+function saveRun(touch, theirs) {
+  const run = RUN;
+  if (!run) return true;
+  if (run.kind !== 'review' && !run.done) {
+    if (touch) run.ts = Math.max(Date.now(), (run.ts || 0) + 1);
+    const paper = run.kind === 'paper', old = paper ? Store.paperP()[run.paper] : Runs.all()[run.id], mine = paper ? paperRec(run) : run;
+    GONE = null;
+    if (!paper && Runs.gone(run.id)) {
+      const e = Store.drillHistory().find(x => x.rid === run.id);
+      GONE = e ? { to: reportHash({ ts: e.ts }), msg: '这份练习已在别处交卷' } : { to: '#/history', msg: '这份练习已在别处删除' };
+    } else if (!old && run.t0 < resetAt()) GONE = { to: '#/home', msg: '本机记录已在别处清空' };
+    if (GONE) return false;
+    const m = !old ? mine : paper ? (theirs ? mergePaperRec(old, mine) : mergePaperRec(mine, old)) : theirs ? mergeAttempt(old, mine) : mergeAttempt(mine, old);
+    if (m.done) {
+      const e = Store.paperHistory().find(x => String(x.pid) === String(run.paper) && Number(x.ts) === Number(m.ts));
+      GONE = { to: e ? reportHash({ pid: run.paper, ts: m.ts }) : `#/report?h=prog&pid=${run.paper}`, msg: '这套卷已在别处交卷' };
+      return false;
+    }
+    if (m !== mine) {
+      if ((m.rs || 0) !== (run.rs || 0)) { run.limit = m.limit || 0; run.over = false; run.rs = m.rs; }
+      for (const f of ['ans', 'judged', 'res', 'qSec', 'mark', 'at']) run[f] = { ...m[f] };
+      run.t0 = m.t0; run.ts = m.ts; run.over = !!m.over || !!run.over;
+    }
+    if (!old || canon(m) !== canon(old)) {
+      if (paper) { if (!recEmpty(m)) LS.set('paper', { ...Store.paperP(), [run.paper]: m }); }
+      else if (old || countAns(m.ans)) Runs.put({ ...run, ...m, from: undefined });
+    }
+    if (paper && touch) Sync.touch();
+  }
+  try { sessionStorage.setItem('xc.run', JSON.stringify(run)); } catch (e) {}
+  return true;
 }
+// 记下某题（'m'+题序 为存疑）的改动时间。设备时钟回拨时也保证比上一次晚
+function stamp(run, k) { run.at[k] = Math.max(Date.now(), (run.at[k] || 0) + 1); run.nav = Math.max(Date.now(), (run.nav || 0) + 1); }
 function clearRun() { RUN = null; try { sessionStorage.removeItem('xc.run'); } catch (e) {} }
 // 旧版会话缺字段时补齐
 function normalizeRun(run) {
   if (!run || !Array.isArray(run.locs) || !run.locs.length) return null;
-  for (const k of ['ans', 'judged', 'res', 'qSec', 'mark']) if (!run[k] || typeof run[k] !== 'object') run[k] = {};
+  for (const k of ['ans', 'judged', 'res', 'qSec', 'mark', 'at']) if (!run[k] || typeof run[k] !== 'object') run[k] = {};
   run.id = run.id || 'r' + (run.t0 || Date.now());
   run.idx = Math.max(0, Math.min(run.locs.length - 1, Number(run.idx) || 0));
   run.mode = run.mode || (run.kind === 'paper' ? 'paper' : 'drill');
   run.judge = run.kind === 'paper' ? 'end' : run.judge === 'end' ? 'end' : 'each';
   if (isDrill(run) && run.batchRecorded) run.done = true;
+  if (run.kind === 'review' || run.done) return run;
+  // 旧记录没有逐题时间，按整份的时间补上，之后新做的题才分得出先后
+  run.t0 = run.t0 || Date.now();
+  run.ts = run.ts || run.savedTs || run.t0;
+  for (const i of Object.keys(run.ans)) if (run.ans[i] && !run.at[i]) run.at[i] = run.ts;
+  for (const i of Object.keys(run.mark)) if (run.mark[i] && !run.at['m' + i]) run.at['m' + i] = run.ts;
   return run;
 }
 function loadRun() {
   try { RUN = normalizeRun(JSON.parse(sessionStorage.getItem('xc.run') || 'null')); } catch (e) { RUN = null; }
-  if (!RUN || RUN.kind !== 'paper' || RUN.done) return;
-  const rec = Store.paperP()[RUN.paper];     // 其他设备同步来的进度更新时，以更新的为准
-  if (rec && (rec.ts || 0) > (RUN.savedTs || 0)) RUN = normalizeRun({ ...RUN, ...progFields(rec) });
+  if (!RUN || RUN.kind === 'review' || RUN.done) return;
+  const old = RUN.kind === 'paper' ? Store.paperP()[RUN.paper] : Runs.all()[RUN.id];
+  const newer = old && old.t0 > RUN.ts;                 // 已经是之后新开的一轮
+  if (newer && !old.done) RUN = normalizeRun({ ...RUN, ...progFields(old) });
+  const pos = r => Number(r.nav) || Number(r.ts) || 0;  // 别处做到了更后面，接着那里做
+  if (old && !old.done && pos(old) >= pos(RUN)) { RUN.idx = Math.min(RUN.locs.length - 1, old.idx || 0); RUN.nav = pos(old); }
+  if ((newer && old.done) || !saveRun()) {
+    const to = GONE ? GONE.to : '#/paper/' + RUN.paper;
+    clearRun();
+    if (location.hash === '#/run') location.replace(to);
+  }
 }
 function startRun(kind, title, locs, opt = {}) {
   const now = Date.now();
@@ -1437,13 +1777,14 @@ function startRun(kind, title, locs, opt = {}) {
     idx: 0,
     judge: opt.judge || 'each',
     limit: opt.limit || 0,
-    t0: now,
+    t0: now, ts: now, nav: now,
+    rs: opt.rs || undefined,
     paper: opt.paper ?? null,
     filter: opt.filter ?? null,
     from: opt.from || location.hash || '#/home',   // 退出后回到哪里
     done: false,
   });
-  saveRun(); openRun(opt.replace);
+  saveRun(!!opt.rs); openRun(opt.replace);
 }
 function resumeRun(id) {
   const run = normalizeRun(Runs.all()[id]);
@@ -1457,15 +1798,15 @@ function openRun(replace) {
   else location.hash = '#/run';
 }
 const progFields = rec => ({
-  idx: rec.idx, ans: { ...rec.ans }, judged: { ...rec.judged }, res: { ...rec.res }, qSec: { ...rec.qSec }, mark: { ...rec.mark },
-  t0: rec.t0 || Date.now(), limit: rec.limit || 0, over: !!rec.over, done: !!rec.done, savedTs: rec.ts || 0,
+  idx: rec.idx, ans: { ...rec.ans }, judged: { ...rec.judged }, res: { ...rec.res }, qSec: { ...rec.qSec }, mark: { ...rec.mark }, at: { ...rec.at },
+  t0: rec.t0 || Date.now(), limit: rec.limit || 0, over: !!rec.over, done: !!rec.done, ts: rec.ts || 0, nav: rec.nav, rs: rec.rs,
 });
-async function openPaper(pid, fresh, limit = 0) {
+async function openPaper(pid, fresh, limit = 0, rs = 0) {
   const p = (await D.papers()).papers[pid];
   if (!p) return;
   const locs = Object.values(p.m).flatMap(([st, n]) => Array.from({ length: n }, (_, i) => st + i));
   const prog = fresh ? null : Store.paperP()[pid];
-  if (!prog) { startRun('paper', p.t, locs, { paper: pid, mode: 'paper', limit }); return; }
+  if (!prog) { startRun('paper', p.t, locs, { paper: pid, mode: 'paper', limit, rs }); return; }
   RUN = normalizeRun({
     kind: 'paper', mode: 'paper', title: p.t, locs, ...progFields(prog),
     paper: pid, filter: null, from: '#/paper/' + pid,
@@ -1489,7 +1830,7 @@ const usedSec = run => Math.round(sumSec(run.qSec));
 // 没做完的专项和套卷，最近的在前
 async function unfinished() {
   const { papers } = await D.papers();
-  const list = Object.values(Runs.all()).filter(x => x && Array.isArray(x.locs) && !x.done).map(x => (
+  const list = Object.values(Runs.all()).filter(x => x && Array.isArray(x.locs) && !x.done && countAns(x.ans)).map(x => (
     { type: 'drill', id: x.id, title: x.title, idx: x.idx || 0, total: x.locs.length, answered: countAns(x.ans), ts: x.ts || 0 }));
   for (const [pid, x] of Object.entries(Store.paperP())) {
     if (!x || x.done || !papers[pid] || !countAns(x.ans)) continue;
@@ -2530,15 +2871,12 @@ route(/^\/paper\/(\d+)$/, async (v, m) => {
     const r = await ask('重新做这套卷？', prog.done ? '之前的成绩会保留在练习历史里。' : `已答的 ${answered} 题会清空，错题本和作答记录不受影响。`,
       [['', '取消'], ['ok', '重新开始', 'primary']]);
     if (r !== 'ok') return;
-    // 写一份新的空进度，而不是删除：删除会在下次同步时被云端旧进度盖回来
-    const pp = Store.paperP(), now = Date.now();
-    pp[idx] = { ans: {}, judged: {}, res: {}, qSec: {}, mark: {}, t0: now, idx: 0, done: false, ts: now };
-    LS.set('paper', pp); Sync.touch();
-    begin();
+    begin(true);
   };
-  const begin = async () => {
+  // 选好计时方式才真正重新开始；这时写下带重新开始时间的新进度，其他设备的旧答案不会再并进来
+  const begin = async again => {
     const r = await ask('这次怎么计时？', '只计算你停在题目上的时间，切到后台或暂停时不走。', [['free', '不限时'], ['limit', `${PAPER_LIMIT / 60} 分钟倒计时`, 'primary']]);
-    if (r) openPaper(idx, true, r === 'limit' ? PAPER_LIMIT : 0);
+    if (r) openPaper(idx, true, r === 'limit' ? PAPER_LIMIT : 0, again ? Date.now() : 0);
   };
   $('#all').onclick = () => (prog && prog.done ? restart() : answered ? openPaper(idx) : begin());
   $$('[data-c]', v).forEach(el => el.onclick = () => {
@@ -2769,8 +3107,8 @@ route(/^\/wrong$/, async v => {
     if (b.dataset.del) {
       const ww = Store.wrong();
       delete ww[b.dataset.del];
-      LS.set('wrong', ww);
       Store.markDeleted('wrong', b.dataset.del, Date.now());
+      LS.set('wrong', ww);
       Sync.touch();
       nav();
     }
@@ -2794,8 +3132,8 @@ route(/^\/star$/, async v => {
     if (b.dataset.del) {
       const ss = Store.star();
       delete ss[b.dataset.del];
-      LS.set('star', ss);
       Store.markDeleted('star', b.dataset.del, Date.now());
+      LS.set('star', ss);
       Sync.touch();
       nav();
     }
@@ -3064,8 +3402,9 @@ function renderGhSync(v) {
       const file = e.target.files && e.target.files[0];
       if (!file) return;
       const reader = new FileReader();
-      reader.onload = () => {
-        const res = GhSync.importJsonText(String(reader.result || ''));
+      reader.onload = async () => {
+        let res = GhSync.importJsonText(String(reader.result || ''));
+        if (res.ok && !await settled()) res = { ok: false, message: '文件已读到，但本机空间不足、没有全部存下，请先腾出空间再导入。' };
         feedback = { kind: res.ok ? 'ok' : 'err', text: res.message };
         toast(res.ok ? '导入成功' : '导入失败');
         draw();
@@ -3306,10 +3645,11 @@ route(/^\/stats$/, async v => {
     GhSync.exportJson();
     toast('已导出学习记录');
   };
-  $('#reset').onclick = () => {
+  $('#reset').onclick = async () => {
     if (!confirm('将清空本机作答记录、错题本、收藏，确定？（不会删除 GitHub 云端历史）')) return;
-    LogBook.clear();
+    LS.set('resetAt', Date.now());      // 别的标签页、正在进行的上传据此不再写回旧数据
     ['wrong', 'star', 'paper', 'paperHistory', 'drillHistory', 'prefs', 'lastPaper', 'deleted', 'runs'].forEach(k => LS.del(k));
+    await Promise.all([LogBook.clear(), Held.clear()]);
     clearRun();
     Sync.touch();
     nav();
@@ -3386,6 +3726,7 @@ function wrapWide(root) {
 
 route(/^\/run$/, async v => {
   if (!RUN) loadRun();
+  else if (!saveRun()) { toast(GONE.msg); const to = GONE.to; clearRun(); location.replace(to); return; }
   if (!RUN) {      // 新标签页直接打开做题地址：接着做最近那份
     const last = (await unfinished())[0];
     if (!last) { location.replace('#/home'); return; }
@@ -3446,7 +3787,7 @@ route(/^\/run$/, async v => {
       RUN.qSec[cur.i] = Math.round(((Number(RUN.qSec[cur.i]) || 0) + d / 1000) * 1000) / 1000;
     }
     showTime();
-    if (now - savedAt > 10000) { savedAt = now; keepTime(); }
+    if (now - savedAt > 10000) { savedAt = now; if (!keepTime()) return; }
     if (RUN.limit && !RUN.over && !asking && sumSec(RUN.qSec) >= RUN.limit) timeUp();
   }
   async function timeUp() {
@@ -3457,7 +3798,22 @@ route(/^\/run$/, async v => {
     RUN.over = true; asking = false;
     if (r === 'ok') { if (await finish()) showReport(); } else keepTime();
   }
-  function keepTime() { saveRun(); if (isPaper) keepPaperTime(); }
+  const keepTime = () => fresh();
+  // 这份练习已在别处交卷或删除：不再写任何东西，带去看结果
+  function leaveGone() {
+    document.removeEventListener('visibilitychange', onHide);
+    LEAVE = null; Tabs.onChange = null; closeLayers(); clearRun();
+    toast(GONE.msg); location.replace(GONE.to);
+  }
+  // 保存并接上其他标签页的新进度，每次作答、翻页、交卷前都先过这里。返回 false 表示已经离开本页
+  function fresh(touch, theirs) {
+    if (!RUN || RUN.done || isReview) return true;
+    const i = RUN.idx, sig = () => [RUN.ans[i] || '', !!RUN.judged[i]].join(), was = sig(), rs = RUN.rs;
+    if (!saveRun(touch, theirs)) { leaveGone(); return false; }
+    if (RUN.rs !== rs) toast('这套卷已在别处重新开始');
+    if (cur && sig() !== was) draw(); else drawBars();
+    return true;
+  }
   function setPaused(on) {
     if (RUN.done || paused === on) return;
     tick();
@@ -3475,14 +3831,15 @@ route(/^\/run$/, async v => {
     $('#unpause').onclick = () => setPaused(false);
     showTime(); TIMER = setInterval(tick, 500);
   }
-  const onHide = () => { last = performance.now(); if (document.hidden && LEAVE) LEAVE(); };
+  const onHide = () => { last = performance.now(); if (!document.hidden) fresh(); else if (LEAVE) LEAVE(); };
   document.addEventListener('visibilitychange', onHide);
 
   // 返回、关闭标签页、切到别的页面，都先存进度
   LEAVE = gone => {
-    if (RUN && !isReview && !RUN.done) { if (!document.hidden) tick(); keepTime(); }
-    if (gone) document.removeEventListener('visibilitychange', onHide);
+    if (RUN && !isReview && !RUN.done) { if (!document.hidden) tick(); saveRun(); }
+    if (gone) { document.removeEventListener('visibilitychange', onHide); Tabs.onChange = null; }
   };
+  Tabs.onChange = () => fresh(false, true);
   $('#quit').onclick = () => {
     const back = RUN.from && RUN.from !== '#/run' ? RUN.from : '#/home', keep = !RUN.done && countAns(RUN.ans) > 0;
     const leave = LEAVE; LEAVE = null; leave(true);
@@ -3501,7 +3858,7 @@ route(/^\/run$/, async v => {
   const showReport = () => {
     const to = RUN.report || '#/history';
     document.removeEventListener('visibilitychange', onHide);
-    LEAVE = null; clearRun(); location.replace(to);
+    LEAVE = null; Tabs.onChange = null; clearRun(); location.replace(to);
   };
 
   /* ---- 画题 ---- */
@@ -3634,26 +3991,27 @@ route(/^\/run$/, async v => {
   /* ---- 作答 ---- */
   // i、q 是选项所在的那道题，不读当前题号，避免切题瞬间记错
   function choose(i, q, L) {
-    if (!cur || cur.i !== i || RUN.judged[i]) return;
+    if (!cur || cur.i !== i || !fresh() || RUN.judged[i]) return;
     const multi = q.a.length > 1;
     if (multi) {
       const set = new Set((RUN.ans[i] || '').split('').filter(Boolean));
       set.has(L) ? set.delete(L) : set.add(L);
       RUN.ans[i] = [...set].sort().join('');
     } else RUN.ans[i] = L;
-    saveRun();
+    stamp(RUN, i);
+    if (!saveRun(true)) { leaveGone(); return; }
     if (!multi && instant) { judge(i, q); return; }
     $$('.opt', box).forEach(b => b.classList.toggle('sel', RUN.ans[i].includes(b.dataset.l)));
     const okb = $('#ok');
     if (okb) { okb.textContent = RUN.ans[i] ? `确认答案（${RUN.ans[i]}）` : '确认答案'; okb.disabled = !RUN.ans[i]; }
     drawBars();
-    if (isPaper) { savePaperProgress(); saveRun(); }
   }
 
   function judge(i, q) {
     const sel = RUN.ans[i] || '';
     if (!sel) { toast('请先选择答案'); return; }
     tick();
+    if (!fresh() || RUN.judged[i]) return;
     const ok = sel === q.a;
     RUN.judged[i] = true;
     RUN.res[i] = ok ? 1 : 0;
@@ -3661,7 +4019,7 @@ route(/^\/run$/, async v => {
     if (Store.markWrong(q, RUN.locs[i], ok)) toast(`连续做对 ${WRONG_CLEAR} 次，已移出错题本`);
     else if (ok && Store.wrong()[q.id]) toast('答对了，再对 1 次移出错题本');
     const allJudged = RUN.locs.every((_, idx) => !!RUN.judged[idx]);
-    saveRun(); syncNav(); draw().then(revealExp);
+    saveRun(true); syncNav(); draw().then(revealExp);
     GhSync.noteAnswered(false);
     if (allJudged) finish().then(done => { if (done && RUN) { drawBars(); toast('全部做完，可以查看报告了'); } });
   }
@@ -3674,51 +4032,49 @@ route(/^\/run$/, async v => {
     finishing = true;
     try {
       tick();
-      const todo = run.locs.map((_, i) => i).filter(i => !run.judged[i] && run.ans[i]);
-      const [qs, mods] = await Promise.all([getQs(todo.map(i => run.locs[i])), modsOf(run.locs)]);
+      if (!fresh()) return false;
+      const need = () => run.locs.map((_, i) => i).filter(i => !run.judged[i] && run.ans[i]), got = new Map();
+      const mods = await modsOf(run.locs);
+      let todo = need();
+      while (todo.some(i => !got.has(i))) {      // 取题时别处可能又做了几题，取齐为止
+        const miss = todo.filter(i => !got.has(i));
+        (await getQs(miss.map(i => run.locs[i]))).forEach((q, k) => got.set(miss[k], q));
+        if (RUN !== run || !fresh()) return false;
+        todo = need();
+      }
+      // 从这里到写完不再等待，别的标签页插不进来
       const now = Date.now();
       Store.addLogs(todo.map((i, k) => {
-        const q = qs[k], ok = run.ans[i] === q.a;
+        const q = got.get(i), ok = run.ans[i] === q.a;
         run.res[i] = ok ? 1 : 0;
-        return buildLogEntry(q, run.locs[i], run.ans[i], ok, run.qSec[i], runMode, run.paper, now + k);
+        // 记作答那一刻的时间：同一份答案即使被交了两次，合并后也只算一条
+        return buildLogEntry(q, run.locs[i], run.ans[i], ok, run.qSec[i], runMode, run.paper, Math.min(run.at[i] || now, now + k));
       }));
-      todo.forEach((i, k) => Store.markWrong(qs[k], run.locs[i], run.res[i] === 1));
+      todo.forEach(i => Store.markWrong(got.get(i), run.locs[i], run.res[i] === 1));
       run.locs.forEach((_, i) => { run.judged[i] = true; });
       const e = resultOf(run, mods, now);
-      if (isPaper) Store.addPaperHistory({ pid: run.paper, ...e });
-      else { Store.addDrillHistory({ mode: runMode, filter: run.filter || null, ...e, locs: run.locs }); Runs.drop(run.id); }
-      run.done = true;
+      run.done = true; run.ts = now;
       run.report = reportHash(isPaper ? { pid: run.paper, ts: now } : { ts: now });
-      if (isPaper) savePaperProgress(run, now);
+      if (isPaper) {
+        Store.addPaperHistory({ pid: run.paper, ...e });
+        const pp = Store.paperP();
+        LS.set('paper', { ...pp, [run.paper]: mergePaperRec(paperRec(run), pp[run.paper]) });
+        Sync.touch();
+      } else {
+        Store.addDrillHistory({ mode: runMode, filter: run.filter || null, rid: run.id, ...e, locs: run.locs });
+        // 成绩没存稳之前，未完成的那份先留着
+        if (storageSafe()) Runs.drop(run.id); else Held.after.push(() => Runs.drop(run.id));
+      }
       saveRun(); syncNav();
       if (isPaper) GhSync.scheduleAutoSync('paper_submit', { immediate: true });
       else GhSync.noteAnswered(true);
+      if (!storageSafe() && !await settled()) toast('成绩还没存进这台设备，请先导出备份');
       return true;
     } catch (e) {
       console.error(e);
       toast(`${verb}失败，请检查网络后再试，作答已保存`);
       return false;
     } finally { finishing = false; }
-  }
-
-  const paperRec = (run, ts) => ({ ans: run.ans, judged: run.judged, res: run.res, qSec: run.qSec, mark: run.mark, t0: run.t0, idx: run.idx, done: run.done, ts, ...(run.limit ? { limit: run.limit, over: !!run.over } : {}) });
-  function savePaperProgress(run = RUN, ts = Date.now()) {
-    if (run.paper == null) return;
-    const p = Store.paperP(), rec = p[run.paper];
-    if (rec && !rec.done && !run.done && (rec.ts || 0) > (run.savedTs || 0)) {   // 做题途中同步来了更新的进度：两边都留
-      for (const k of ['ans', 'qSec', 'mark']) run[k] = { ...rec[k], ...run[k] };
-    }
-    p[run.paper] = paperRec(run, ts);
-    run.savedTs = ts;
-    LS.set('paper', p);
-    Sync.touch();
-  }
-  // 只补记用时：不改时间戳、不触发同步，免得一个闲置的标签页关闭时盖掉其他设备更新的进度
-  function keepPaperTime() {
-    const p = Store.paperP(), rec = p[RUN.paper];
-    if (!rec || rec.done || rec.ts !== RUN.savedTs) return;
-    p[RUN.paper] = paperRec(RUN, rec.ts);
-    LS.set('paper', p);
   }
 
   /* ---- 顶栏、底栏、答题卡 ---- */
@@ -3790,10 +4146,11 @@ route(/^\/run$/, async v => {
   function go(i) {
     if (i < 0 || i >= total || i === RUN.idx) return;
     tick();
-    RUN.idx = i;
-    if (isPaper) savePaperProgress();
+    if (!fresh()) return;
+    RUN.idx = i; RUN.nav = Date.now();
     saveRun();
     draw();
+    retryImgs(matPane);
   }
   const next = () => { if (RUN.idx < total - 1) go(RUN.idx + 1); else if (!isReview) submit(); };
 
@@ -3802,10 +4159,11 @@ route(/^\/run$/, async v => {
   $('#card').onclick = () => openSheet();
   $('#pad').onclick = () => Scratchpad.toggle();
   $('#mark').onclick = () => {
+    if (!fresh()) return;
     const i = RUN.idx;
     RUN.mark[i] ? delete RUN.mark[i] : RUN.mark[i] = 1;
-    if (isPaper) savePaperProgress();
-    saveRun(); drawBars();
+    stamp(RUN, 'm' + i);
+    fresh(true);
   };
   $('#star').onclick = () => {
     if (!cur) return;
@@ -4015,19 +4373,36 @@ route(/^\/q\/(\d+)$/, async (v, m) => {
 
 /* ---------------- 启动 ---------------- */
 window.addEventListener('hashchange', nav);
-// 题库里有个别图片缺失：明确写出来，不留一个看不懂的破图标
+// 图片加载失败时写明白，点一下可以重试；换题、恢复联网时也会自动重试
 document.addEventListener('error', e => {
   const el = e.target;
   if (!el || el.tagName !== 'IMG' || !el.isConnected) return;
   const tip = document.createElement('span');
   tip.className = 'img-miss';
-  tip.textContent = '[图片加载失败]';
+  tip.textContent = '图片加载失败，点此重试';
+  tip.setAttribute('role', 'button'); tip.tabIndex = 0;
+  tip._img = el;
   el.replaceWith(tip);
 }, true);
+function retryImgs(root) {
+  $$('.img-miss', root).forEach(tip => { if (tip._img) tip.replaceWith(tip._img.cloneNode()); });
+}
+// 图片可能在选项里，重试不能算作选中
+const onMiss = e => {
+  const tip = e.target.closest && e.target.closest('.img-miss');
+  if (!tip || !tip._img || (e.type === 'keydown' && e.key !== 'Enter' && e.key !== ' ')) return;
+  e.preventDefault(); e.stopPropagation();
+  tip.replaceWith(tip._img.cloneNode());
+};
+document.addEventListener('click', onMiss, true);
+document.addEventListener('keydown', onMiss, true);
+window.addEventListener('online', () => retryImgs());
+window.addEventListener('storage', e => Tabs.onStorage(e));
+window.addEventListener('beforeunload', e => { if (!storageSafe()) { e.preventDefault(); e.returnValue = ''; } });
 async function boot() {
-  loadRun();
   await Auth.init();
-  await LogBook.load();
+  if (!Auth.user) await openStore();
+  loadRun();        // 旧版只存在会话里的专项，这时会存进未完成列表
   nav();
   D.meta(); D.papers();
   if (Auth.server === false) GhSync.silentStartupPull();
