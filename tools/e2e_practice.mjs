@@ -252,7 +252,7 @@ await test('骨架 B6：同组题切换时材料位置不动，题目回到顶�
 
 await test('骨架：答题卡按模块分组，可筛未答和存疑，可跳题', async () => {
   const p = await open(PHONE);
-  await go(p, '#/paper/0'); await click(p, '#all');
+  await go(p, '#/paper/0'); await click(p, '#all'); await click(p, '.dlg [data-v="free"]');
   await p.waitForSelector('.opt');
   await click(p, '.opt'); await click(p, '#mark'); await click(p, '#card');
   await p.waitForSelector('.sheet .nums');
@@ -316,7 +316,7 @@ await test('骨架：材料上的笔迹同组共用，题目笔迹各题独立�
 });
 
 /* ---- 报告与历史 ---- */
-const paperStart = async (p, pid = 0) => { await go(p, '#/paper/' + pid); await click(p, '#all'); await p.waitForSelector('.opt'); };
+const paperStart = async (p, pid = 0) => { await go(p, '#/paper/' + pid); await click(p, '#all'); await click(p, '.dlg [data-v="free"]'); await p.waitForSelector('.opt'); };
 // 直接写入作答：前 right 题答对，接着 wrong 题答错
 const fill = (p, right, wrong) => run(p, `(async()=>{const qs=await getQs(RUN.locs.slice(0,${right + wrong}));qs.forEach((q,i)=>{RUN.ans[i]=i<${right}?q.a:(q.a==='A'?'B':'A');RUN.qSec[i]=30});saveRun();nav()})()`).then(() => p.waitForTimeout(400));
 const submitRun = async p => { await click(p, '#card'); await p.waitForSelector('[data-submit]'); await click(p, '[data-submit]'); await p.waitForSelector('.dlg'); await click(p, '.dlg [data-v="ok"]'); };
@@ -354,7 +354,7 @@ await test('报告：试卷页和列表不再把作答比例写成百分比成�
   await go(p, '#/papers'); assert.match(await p.textContent('.pitem[data-i="0"] .go'), /^进度 12\/\d+$/);
   await go(p, '#/paper/0'); await click(p, '#resume'); await p.waitForSelector('.opt'); await submitRun(p); await p.waitForSelector('.rep-top');
   await go(p, '#/papers'); assert.match(await p.textContent('.pitem[data-i="0"] .go'), /^已交卷 · 答对 8\/\d+$/);
-  await go(p, '#/paper/0'); await click(p, '#restart'); await click(p, '.dlg [data-v="ok"]'); await p.waitForSelector('.opt');
+  await go(p, '#/paper/0'); await click(p, '#restart'); await click(p, '.dlg [data-v="ok"]'); await p.waitForSelector('.dlg [data-v="free"]'); await click(p, '.dlg [data-v="free"]'); await p.waitForSelector('.opt');
   assert.deepEqual(await run(p, '[RUN.idx,Object.keys(RUN.ans).length,RUN.done,Store.paperHistory().length]'), [0, 0, false, 1], '重新开始不丢历史');
 });
 
@@ -445,6 +445,124 @@ await test('兼容：闲置标签页关闭时，不会盖掉其他设备同步�
   await p.evaluate(() => { const x = Store.paperP(); x[0] = { ...x[0], ans: { ...x[0].ans, 7: 'D' }, ts: Date.now() + 9000 }; LS.set('paper', x); });
   await click(p, '.opt[data-l="A"]'); await p.waitForTimeout(100);
   assert.deepEqual(await run(p, '[Store.paperP()[0].ans[2].includes("A"),Store.paperP()[0].ans[7]]'), [true, 'D']);
+});
+
+/* ---- 计时与模式 ---- */
+const used = p => run(p, 'sumSec(RUN.qSec)');
+const hide = (p, on) => p.evaluate(on => { Object.defineProperty(document, 'hidden', { configurable: true, get: () => on }); document.dispatchEvent(new Event('visibilitychange')); }, on);
+const near = (a, b, msg) => assert.ok(Math.abs(a - b) < 0.75, `${msg}：${a} 应约等于 ${b}`);
+
+await test('计时 B4 B14：切后台、暂停、看解析、离开后都不计时', async () => {
+  const p = await open(PHONE);
+  await start(p, (await single(p)).slice(0, 4));
+  await p.waitForTimeout(1500);
+  const a = await used(p); assert.ok(a > 1 && a < 2.6, '可见时应计时 ' + a);
+  await hide(p, true); await p.waitForTimeout(2000); await hide(p, false); await p.waitForTimeout(100);
+  near(await used(p), a, '切到后台');
+  await click(p, '#timer'); assert.equal(await p.isVisible('#rpause'), true);
+  const b = await used(p); await p.keyboard.press('a'); await p.waitForTimeout(1500);
+  near(await used(p), b, '暂停'); assert.equal(await run(p, 'JSON.stringify(RUN.ans)'), '{}', '暂停时不能作答');
+  await click(p, '#unpause'); await p.waitForTimeout(1700);
+  assert.ok(await used(p) > b + 0.8, '继续后应接着走');
+  await click(p, '.opt'); await p.waitForSelector('.exp');
+  const c = await used(p); await p.waitForTimeout(1500); near(await used(p), c, '看解析');
+  assert.match(await p.textContent('.spent'), /本题用时 0:0\d/);
+  near(await run(p, 'Store.log()[0].sec'), c, '作答记录里的用时');
+  await click(p, '#quit'); await p.waitForTimeout(1500); await go(p, '#/home'); await click(p, '#resumeLast'); await p.waitForSelector('.exp');
+  near(await used(p), c, '离开再回来');
+});
+
+await test('计时：离开 26 小时后套卷用时不变，交卷后不再走', async () => {
+  const T = Date.now() - 26 * 3600e3;
+  const p = await open(PHONE, { seed: { 'xc.paper': { 0: { ans: { 0: 'A' }, judged: {}, res: {}, qSec: { 0: 65 }, t0: T, idx: 1, done: false, ts: T } } } });
+  await go(p, '#/paper/0'); await click(p, '#resume'); await p.waitForSelector('.opt');
+  assert.match(await p.textContent('#timer'), /^1:0[56]$/);
+  await submitRun(p); await p.waitForSelector('.rep-top');
+  assert.match(await p.textContent('.rep-top'), /1 分 [5-9] 秒/);
+  const s = await run(p, 'Store.paperHistory()[0].sec'); assert.ok(s >= 65 && s < 72, '历史用时 ' + s);
+});
+
+await test('计时：120 分钟倒计时可选，到点可交卷或继续并单独显示超时', async () => {
+  const p = await open(PHONE);
+  await go(p, '#/paper/0'); await click(p, '#all'); await click(p, '.dlg [data-v="limit"]'); await p.waitForSelector('.opt');
+  assert.match(await p.textContent('#timer'), /^剩 (2:00:00|1:59:5\d)$/);
+  await click(p, '.opt'); await run(p, 'RUN.qSec[3]=7185');
+  await p.waitForSelector('.dlg h4', { timeout: 25000 });
+  assert.match(await p.textContent('.dlg'), /120 分钟到了/);
+  await click(p, '.dlg [data-v="go"]'); await p.waitForTimeout(1200);
+  assert.match(await p.textContent('#timer'), /^超时 0:0\d$/); assert.equal(await p.locator('.dlg').count(), 0);
+  await click(p, '#quit'); await p.waitForSelector('#resume'); await click(p, '#resume'); await p.waitForSelector('.opt'); await p.waitForTimeout(700);
+  assert.match(await p.textContent('#timer'), /^超时/); assert.equal(await p.locator('.dlg').count(), 0, '同一次只提醒一次');
+});
+
+await test('模式：做题模式做完统一对答案，背题模式每题立即看，选择会记住', async () => {
+  const p = await open(PHONE);
+  await go(p, '#/drill'); await click(p, '.chip[data-g="n"][data-v="10"]');
+  assert.equal(await p.getAttribute('[data-judge="each"]', 'aria-pressed'), 'true', '默认沿用原来的每题判分');
+  await click(p, '[data-judge="end"]'); await click(p, '#start'); await p.waitForSelector('.opt');
+  await click(p, '.opt'); await p.waitForTimeout(250);
+  assert.equal(await p.locator('.exp').count(), 0); assert.equal(await run(p, 'Store.log().length'), 0);
+  assert.equal(await p.locator('.opt.sel').count(), 1);
+  await fill(p, 6, 3); await submitRun(p); await p.waitForSelector('.rep-top');
+  assert.match((await p.textContent('.rep-top')).replace(/\s+/g, ' '), /6 ?\/ 10 题答对.*67%/);
+  assert.deepEqual(await run(p, '[Store.log().length,Object.keys(Store.wrong()).length,Store.drillHistory().length,Object.keys(Runs.all()).length]'), [9, 3, 1, 0]);
+  await go(p, '#/drill');
+  assert.equal(await p.getAttribute('[data-judge="end"]', 'aria-pressed'), 'true');
+  assert.equal(await run(p, 'Store.prefs().drill.n'), 10, '切换模式不能丢掉其他筛选偏好');
+  await click(p, '[data-judge="each"]'); await click(p, '#start'); await p.waitForSelector('.opt');
+  const multi = await run(p, 'getQ(RUN.locs[0]).then(q=>q.a.length>1)');
+  await click(p, '.opt'); if (multi) await click(p, '#ok');
+  await p.waitForSelector('.exp');
+});
+
+await test('错题：连续做对 2 次才移出，中间做错重新计，旧错题可用', async () => {
+  const p0 = await open();
+  const [id, loc] = await run(p0, `(async()=>{const l=${(await single(p0))[0]};return [(await getQ(l)).id,l]})()`);
+  const p = await open(PHONE, { seed: { 'xc.wrong': { [id]: { n: 3, t: 5, loc, m: '01', reason: '计算失误', note: '备注' } } } });
+  const redo = async right => {
+    await go(p, '#/wrong'); await click(p, '[data-do]'); await p.waitForSelector('.opt'); await p.waitForTimeout(150);
+    const L = await run(p, `getQ(${loc}).then(q=>${right}?q.a:q.L.find(x=>x!==q.a))`);
+    await click(p, `.opt[data-l="${L}"]`); await p.waitForSelector('.exp'); await click(p, '#quit'); await p.waitForTimeout(200);
+  };
+  const rec = () => run(p, `Store.wrong()[${id}]||null`);
+  await redo(true); assert.equal((await rec()).streak, 1); assert.equal((await rec()).note, '备注');
+  await go(p, '#/wrong'); assert.match(await p.textContent('.qrow'), /再对 1 次移出/);
+  await redo(false); assert.deepEqual([(await rec()).streak, (await rec()).n], [0, 4]);
+  await redo(true); assert.ok(await rec()); await redo(true); assert.equal(await rec(), null);
+  assert.ok(await run(p, `Store.deleted().wrong[${id}]>0`), '移出要留下删除凭证，供同步使用');
+});
+
+await test('兼容：新增字段经过云端合并不丢，旧云端数据照常合并', async () => {
+  const p = await open(PHONE);
+  const out = await p.evaluate(() => {
+    LS.set('wrong', { 5: { n: 2, t: 200, loc: 1, m: '01', streak: 1 }, 6: { n: 1, t: 100, loc: 2, m: '01' } });
+    LS.set('paper', { 0: { ans: { 0: 'A' }, judged: {}, res: {}, qSec: { 0: 3.25 }, mark: { 0: 1 }, limit: 7200, t0: 1, idx: 0, done: false, ts: 50 } });
+    LS.set('drillHistory', [{ title: 'x', mode: 'drill', filter: null, total: 1, correct: 1, accuracy: 100, sec: 3, ts: 9, answered: 1, ans: 'A', res: '1', secs: '3', locs: [1] }]);
+    Store.setPref('drill', { n: 20, judge: 'end' });
+    const remote = GhSync.parsePayload({ schemaVersion: 2, wrong: { 5: { n: 3, t: 100, loc: 1, m: '01' }, 7: { n: 1, t: 1, loc: 3, m: '02' } }, star: {}, log: [{ id: 5, t: 1, ok: false }],
+      paper: { 0: { ans: {}, ts: 10 }, 9: { ans: { 0: 'B' }, ts: 7 } }, paperHistory: [{ pid: 9, title: 'r', total: 5, correct: 1, ts: 3 }], drillHistory: [{ title: 'x', mode: 'drill', total: 1, correct: 1, accuracy: 100, sec: 3, ts: 9 }], prefs: { drill: { n: 50, ts: 1 } } });
+    const m = GhSync.computeMerged(remote);
+    return { m, safe: validateMergeSafety(remote, m).ok };
+  });
+  assert.equal(out.safe, true);
+  assert.deepEqual([out.m.wrong[5].streak, out.m.wrong[5].n, Object.keys(out.m.wrong).length], [1, 3, 3]);
+  assert.deepEqual([out.m.paper[0].mark, out.m.paper[0].limit, out.m.paper[9].ans], [{ 0: 1 }, 7200, { 0: 'B' }]);
+  assert.deepEqual([out.m.drillHistory.length, out.m.drillHistory[0].ans, out.m.prefs.drill.judge, out.m.paperHistory.length, out.m.log.length], [1, 'A', 'end', 1, 1]);
+});
+
+await test('兼容：登录迁移时，已归档的大日志整份带走', async () => {
+  const p = await open(PHONE);
+  const r = await p.evaluate(async () => {
+    const base = buildLogEntry(await getQ(60), 60, 'A', true, 42, 'drill', 12, 1700000000000);
+    Store.setLog(Array.from({ length: 25000 }, (_, i) => ({ ...base, t: base.t + i, ts: base.t + i })));
+    while (LogBook.putting) await LogBook.putting;
+    const over = LogBook.over();
+    await enterUser('tester');
+    const n = Store.log().length;
+    LogBook.cache = null; await LogBook.load();
+    return [over, n, Store.log().length, localStorage.getItem('xc.log')];
+  });
+  assert.deepEqual(r, [true, 25000, 25000, null]);
 });
 
 /* ==== 后续测试插在这里 ==== */

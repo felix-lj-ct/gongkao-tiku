@@ -9,6 +9,8 @@ const SHARD = 600;
 const LETTERS = 'ABCDEFGH';
 const MAX_Q_SEC = 600;
 const WRONG_REASONS = ['审题马虎', '二选一纠结', '知识点盲区', '计算失误', '时间不够蒙的'];
+const WRONG_CLEAR = 2;           // 错题连续做对几次才移出错题本
+const PAPER_LIMIT = 7200;        // 套卷倒计时，秒
 const AUTO_SYNC_BATCH = 10;
 const AUTO_SYNC_COOLDOWN_MS = 15000;
 const AUTO_SYNC_DEBOUNCE_MS = 350;
@@ -327,13 +329,20 @@ const Store = {
     const w = Store.wrong();
     if (!ok) {
       const prev = w[q.id] || {};
-      w[q.id] = { ...prev, n: (prev.n || 0) + 1, t: Date.now(), loc, m: q.m };
+      w[q.id] = { ...prev, n: (prev.n || 0) + 1, t: Date.now(), loc, m: q.m, streak: 0 };
       LS.set('wrong', w);
       Store.clearDeleted('wrong', q.id);
       Sync.touch();
       return false;
     }
     if (w[q.id]) {
+      const streak = (Number(w[q.id].streak) || 0) + 1;   // 旧记录没有这个字段，从 0 算起
+      if (streak < WRONG_CLEAR) {
+        w[q.id] = { ...w[q.id], streak, t: Date.now() };
+        LS.set('wrong', w);
+        Sync.touch();
+        return false;
+      }
       delete w[q.id];
       LS.set('wrong', w);
       Store.markDeleted('wrong', q.id, Date.now());
@@ -1407,6 +1416,7 @@ function normalizeRun(run) {
   run.id = run.id || 'r' + (run.t0 || Date.now());
   run.idx = Math.max(0, Math.min(run.locs.length - 1, Number(run.idx) || 0));
   run.mode = run.mode || (run.kind === 'paper' ? 'paper' : 'drill');
+  run.judge = run.kind === 'paper' ? 'end' : run.judge === 'end' ? 'end' : 'each';
   if (isDrill(run) && run.batchRecorded) run.done = true;
   return run;
 }
@@ -1425,7 +1435,8 @@ function startRun(kind, title, locs, opt = {}) {
     title,
     locs,
     idx: 0,
-    qShownAt: now,
+    judge: opt.judge || 'each',
+    limit: opt.limit || 0,
     t0: now,
     paper: opt.paper ?? null,
     filter: opt.filter ?? null,
@@ -1437,7 +1448,7 @@ function startRun(kind, title, locs, opt = {}) {
 function resumeRun(id) {
   const run = normalizeRun(Runs.all()[id]);
   if (!run) { toast('这份练习已不在本机'); return; }
-  RUN = { ...run, qShownAt: Date.now(), from: location.hash || '#/home' };
+  RUN = { ...run, from: location.hash || '#/home' };
   saveRun(); openRun();
 }
 function openRun(replace) {
@@ -1447,23 +1458,34 @@ function openRun(replace) {
 }
 const progFields = rec => ({
   idx: rec.idx, ans: { ...rec.ans }, judged: { ...rec.judged }, res: { ...rec.res }, qSec: { ...rec.qSec }, mark: { ...rec.mark },
-  t0: rec.t0 || Date.now(), done: !!rec.done, savedTs: rec.ts || 0,
+  t0: rec.t0 || Date.now(), limit: rec.limit || 0, over: !!rec.over, done: !!rec.done, savedTs: rec.ts || 0,
 });
-async function openPaper(pid, fresh) {
+async function openPaper(pid, fresh, limit = 0) {
   const p = (await D.papers()).papers[pid];
   if (!p) return;
   const locs = Object.values(p.m).flatMap(([st, n]) => Array.from({ length: n }, (_, i) => st + i));
   const prog = fresh ? null : Store.paperP()[pid];
-  if (!prog) { startRun('paper', p.t, locs, { paper: pid, mode: 'paper' }); return; }
+  if (!prog) { startRun('paper', p.t, locs, { paper: pid, mode: 'paper', limit }); return; }
   RUN = normalizeRun({
     kind: 'paper', mode: 'paper', title: p.t, locs, ...progFields(prog),
-    qShownAt: Date.now(), paper: pid, filter: null, from: '#/paper/' + pid,
+    paper: pid, filter: null, from: '#/paper/' + pid,
   });
   saveRun(); openRun();
 }
+// 判题方式：each 每题立即看答案（背题），end 做完统一对答案（做题）
+const judgePref = () => ((Store.prefs().drill || {}).judge === 'end' ? 'end' : 'each');
+const judgeSeg = () => `<div class="jseg" role="group" aria-label="练习方式">
+  ${[['each', '背题模式', '每题立即看答案'], ['end', '做题模式', '做完统一对答案']].map(([k, t, d]) => `<button data-judge="${k}" aria-pressed="${judgePref() === k}"><b>${t}</b><span>${d}</span></button>`).join('')}</div>`;
+function bindJudgeSeg(root) {
+  const btns = $$('[data-judge]', root);
+  btns.forEach(b => b.onclick = () => {
+    if (b.dataset.judge !== judgePref()) Store.setPref('drill', { ...(Store.prefs().drill || {}), judge: b.dataset.judge });
+    btns.forEach(x => x.setAttribute('aria-pressed', x === b));
+  });
+}
 const countAns = ans => Object.values(ans || {}).filter(Boolean).length;
 const sumSec = qSec => Object.values(qSec || {}).reduce((a, b) => a + (Number(b) || 0), 0);
-const usedSec = run => sumSec(run.qSec);
+const usedSec = run => Math.round(sumSec(run.qSec));
 // 没做完的专项和套卷，最近的在前
 async function unfinished() {
   const { papers } = await D.papers();
@@ -1488,7 +1510,7 @@ function resultOf(run, mods, ts) {
     b.total++;
     if (run.ans[i]) b.answered++;
     if (run.ans[i] && run.res[i] === 1) b.correct++;
-    b.sec += Number(run.qSec[i]) || 0;
+    b.sec += Math.round(Number(run.qSec[i]) || 0);
   });
   for (const b of Object.values(byModule)) b.accuracy = pct(b.correct, b.total);
   const answered = all.filter(i => run.ans[i]).length, correct = all.filter(i => run.ans[i] && run.res[i] === 1).length;
@@ -1496,7 +1518,7 @@ function resultOf(run, mods, ts) {
   e.act = e.sec;              // 有这个字段说明用时只算有效作答时间
   e.ans = all.map(i => run.ans[i] || '').join(',');
   e.res = all.map(i => (run.ans[i] ? (run.res[i] === 1 ? 1 : 0) : '-')).join('');
-  e.secs = all.map(i => Number(run.qSec[i]) || 0).join(',');
+  e.secs = all.map(i => Math.round(Number(run.qSec[i]) || 0)).join(',');
   const mk = all.filter(i => run.mark[i]);
   if (mk.length) e.mark = mk.join(',');
   return e;
@@ -1508,7 +1530,7 @@ function detailFromProg(rec, total) {
   return {
     ans: all.map(i => ans[i] || '').join(','),
     res: all.map(i => (ans[i] ? (res[i] === 1 ? 1 : 0) : '-')).join(''),
-    secs: all.map(i => Number(qSec[i]) || 0).join(','),
+    secs: all.map(i => Math.round(Number(qSec[i]) || 0)).join(','),
     mark: Object.keys(rec.mark || {}).join(','),
   };
 }
@@ -2233,7 +2255,7 @@ async function render(fn, m, query) {
   if (TIMER) { clearInterval(TIMER); TIMER = null; }
   document.onkeydown = null;
   const path = (location.hash.slice(1) || '/home').split('?')[0];
-  if (LEAVE) { const f = LEAVE; LEAVE = null; f(); }   // 离开做题页前存好进度
+  if (LEAVE) { const f = LEAVE; LEAVE = null; f(true); }   // 离开做题页前存好进度
   closeLayers();
   Scratchpad.unmount();
   document.body.classList.toggle('run-mode', path === '/run');
@@ -2387,8 +2409,8 @@ route(/^\/home$/, async v => {
   <div class="sec-title"><h3>三种刷题方式</h3><span>对应三种复习目标</span></div>
   <div class="grid g3">
     ${wayCard('套卷模考', '按真实试卷顺序做，交卷后统一判分并给出分模块成绩，最接近考场状态。', '#/papers', '选择试卷')}
-    ${wayCard('专项突破', '锁定模块 / 题型 / 考点，即时判分，专治薄弱环节。', '#/drill', '配置练习')}
-    ${wayCard('错题复盘', w ? `当前有 ${w} 道错题待消灭，重做答对即移出。` : '做错的题自动进错题本，答对即移出。', '#/wrong', '打开错题本')}
+    ${wayCard('专项突破', '锁定模块 / 题型 / 考点，可以每题看答案，也可以做完统一对。', '#/drill', '配置练习')}
+    ${wayCard('错题复盘', w ? `当前有 ${w} 道错题待消灭，连续做对 ${WRONG_CLEAR} 次才移出。` : `做错的题自动进错题本，连续做对 ${WRONG_CLEAR} 次才移出。`, '#/wrong', '打开错题本')}
   </div>
 
   <div class="sec-title"><h3>高频考点 TOP 12</h3><span>按题量排序 · 复习性价比最高的部分</span></div>
@@ -2492,9 +2514,10 @@ route(/^\/paper\/(\d+)$/, async (v, m) => {
   <div class="rows">
     <div class="card" style="padding:16px 18px;display:flex;align-items:center;gap:14px;cursor:pointer" id="all">
       <div style="flex:0 0 30px;height:30px;border-radius:9px;background:var(--accent-soft);color:var(--accent);display:grid;place-items:center;font-weight:700">整</div>
-      <div style="flex:1"><b style="font-size:14.5px">整卷练习</b><div class="muted" style="font-size:12px">全部 ${p.n} 题，交卷后统一判分</div></div>
+      <div style="flex:1"><b style="font-size:14.5px">整卷练习</b><div class="muted" style="font-size:12px">全部 ${p.n} 题，交卷后统一判分，可选 ${PAPER_LIMIT / 60} 分钟倒计时</div></div>
       <span class="btn sm primary">${prog && prog.done ? '再做一次' : answered ? '继续' : '开始'}</span>
     </div>
+    <div class="part-h"><b>只练一个模块</b>${judgeSeg()}</div>
     ${Object.entries(p.m).map(([c, [st, n]]) => `<div class="card" style="padding:14px 18px;display:flex;align-items:center;gap:14px;cursor:pointer" data-c="${c}">
       <div style="flex:0 0 30px;height:30px;border-radius:9px;background:${MCOLOR[c]}1a;color:${MCOLOR[c]};display:grid;place-items:center;font-weight:700">${MNAME[c].slice(0, 1)}</div>
       <div style="flex:1"><b style="font-size:14px">${MNAME[c]}</b><div class="muted" style="font-size:12px">${n} 题</div></div>
@@ -2511,14 +2534,19 @@ route(/^\/paper\/(\d+)$/, async (v, m) => {
     const pp = Store.paperP(), now = Date.now();
     pp[idx] = { ans: {}, judged: {}, res: {}, qSec: {}, mark: {}, t0: now, idx: 0, done: false, ts: now };
     LS.set('paper', pp); Sync.touch();
-    openPaper(idx, true);
+    begin();
   };
-  $('#all').onclick = () => (prog && prog.done ? restart() : openPaper(idx));
+  const begin = async () => {
+    const r = await ask('这次怎么计时？', '只计算你停在题目上的时间，切到后台或暂停时不走。', [['free', '不限时'], ['limit', `${PAPER_LIMIT / 60} 分钟倒计时`, 'primary']]);
+    if (r) openPaper(idx, true, r === 'limit' ? PAPER_LIMIT : 0);
+  };
+  $('#all').onclick = () => (prog && prog.done ? restart() : answered ? openPaper(idx) : begin());
   $$('[data-c]', v).forEach(el => el.onclick = () => {
     const c = el.dataset.c, [st, n] = p.m[c];
     const locs = []; for (let i = 0; i < n; i++) locs.push(st + i);
-    startRun('part', p.t + ' · ' + MNAME[c], locs, { paper: idx, mode: 'drill' });
+    startRun('part', p.t + ' · ' + MNAME[c], locs, { paper: idx, mode: 'drill', judge: judgePref() });
   });
+  bindJudgeSeg(v);
   if ($('#resume')) $('#resume').onclick = () => openPaper(idx);
   if ($('#report')) $('#report').onclick = () => { location.hash = past[0] && Math.abs(past[0].ts - prog.ts) < 300000 ? reportHash(past[0]) : `#/report?h=prog&pid=${idx}`; };
   if ($('#restart')) $('#restart').onclick = restart;
@@ -2624,8 +2652,9 @@ route(/^\/drill$/, async (v, m, q) => {
 
   v.innerHTML = `
   <h1 class="pg">专项练习</h1>
-  <p class="sub">按「模块 → 题型 → 考点」三级筛选，边做边判。提分效率最高的方式：把时间压在错得最多的那一类上。</p>
+  <p class="sub">按「模块 → 题型 → 考点」三级筛选。提分效率最高的方式：把时间压在错得最多的那一类上。</p>
   <div class="card filters" id="filters"></div>
+  ${judgeSeg()}
   <div class="card" style="padding:16px 20px;display:flex;align-items:center;gap:16px;flex-wrap:wrap">
     <div><b style="font-size:26px;font-variant-numeric:tabular-nums" id="cnt">0</b><span class="muted" style="font-size:12px;margin-left:6px">题符合条件</span></div>
     <div class="spacer"></div>
@@ -2648,15 +2677,16 @@ route(/^\/drill$/, async (v, m, q) => {
   };
 
   drawFilters(); drawCount();
+  bindJudgeSeg(v);
 
   $('#start').onclick = () => {
     const filterSnap = { m: st.m, t: st.t, k: st.k, y: st.y, r: st.r, n: st.n, dedupe: st.dedupe, order: st.order };
-    Store.setPref('drill', filterSnap);
+    Store.setPref('drill', { ...filterSnap, judge: judgePref() });
     let locs = match();
     if (st.order === 'rand') for (let i = locs.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [locs[i], locs[j]] = [locs[j], locs[i]]; }
     locs = locs.slice(0, st.n);
     const name = [st.m === 'all' ? '全模块' : MNAME[st.m], st.t !== 'all' ? st.t : '', st.k !== 'all' ? st.k : ''].filter(Boolean).join(' · ');
-    startRun('drill', '专项：' + name, locs, { mode: 'drill', filter: filterSnap });
+    startRun('drill', '专项：' + name, locs, { mode: 'drill', filter: filterSnap, judge: judgePref() });
   };
 });
 
@@ -2686,13 +2716,15 @@ route(/^\/wrong$/, async v => {
   const items = await getSavedQs('wrong');
   const ids = items.map(x => x.id), w = Store.wrong();
   v.innerHTML = `<h1 class="pg">错题本</h1>
-  <p class="sub">做错的题自动进来，重做答对后自动移出。可点选错因标签方便 AI 复盘分析。当前 ${ids.length} 题。</p>
+  <p class="sub">做错的题自动进来，连续做对 ${WRONG_CLEAR} 次才移出，中间做错就重新计。可点选错因标签方便 AI 复盘分析。当前 ${ids.length} 题。</p>
+  ${ids.length > 1 ? judgeSeg() : ''}
   <div class="row" style="margin-bottom:16px">
     <button class="btn primary" id="redo" ${ids.length ? '' : 'disabled'}>重做全部错题</button>
     <button class="btn" id="clear" ${ids.length ? '' : 'disabled'}>清空</button>
   </div>
   <div id="list"></div>`;
-  $('#redo').onclick = () => startRun('drill', '错题重做', ids.map(id => w[id].loc).filter(x => x != null), { mode: 'wrong' });
+  $('#redo').onclick = () => startRun('drill', '错题重做', ids.map(id => w[id].loc).filter(x => x != null), { mode: 'wrong', judge: judgePref() });
+  bindJudgeSeg(v);
   $('#clear').onclick = () => {
     if (!confirm('确定清空错题本？')) return;
     const now = Date.now();
@@ -2715,7 +2747,7 @@ route(/^\/wrong$/, async v => {
         ${WRONG_REASONS.map(r => `<button type="button" class="rchip ${rec.reason === r ? 'on' : ''}" data-reason="${esc(r)}" data-qid="${q.id}">${esc(r)}</button>`).join('')}
       </div>
     </div>
-    <div class="r"><span class="tag red">错 ${rec.n || 1} 次</span>
+    <div class="r"><span class="tag red">错 ${rec.n || 1} 次</span>${rec.streak ? `<span class="tag green">再对 ${WRONG_CLEAR - rec.streak} 次移出</span>` : ''}
       <div class="row" style="gap:6px">
         <button class="btn sm" data-do="${rec.loc}">重做</button>
         <button class="btn sm ghost" data-del="${q.id}">移除</button>
@@ -3358,31 +3390,21 @@ route(/^\/run$/, async v => {
     const last = (await unfinished())[0];
     if (!last) { location.replace('#/home'); return; }
     if (last.type === 'paper') { await openPaper(+last.id); return; }
-    RUN = { ...normalizeRun(Runs.all()[last.id]), qShownAt: Date.now() };
+    RUN = normalizeRun(Runs.all()[last.id]);
     saveRun();
   }
   const total = RUN.locs.length;
   const isPaper = RUN.kind === 'paper';
   const runMode = RUN.mode || (isPaper ? 'paper' : 'drill');
   const isReview = RUN.kind === 'review';
-  const instant = !isPaper;   // 整卷模式交卷前不判分
+  const instant = RUN.judge === 'each';   // 套卷和做题模式，交卷前不判分
   const no = i => (RUN.nos ? RUN.nos[i] : i + 1);   // 只看错题时仍显示原题号
-  if (!RUN.qShownAt) RUN.qShownAt = Date.now();
-
-  function flushQTime(idx) {
-    if (idx == null || !RUN.qShownAt) return;
-    const now = Date.now();
-    const delta = Math.max(0, Math.min(MAX_Q_SEC, Math.round((now - RUN.qShownAt) / 1000)));
-    RUN.qSec[idx] = Math.min(MAX_Q_SEC, (RUN.qSec[idx] || 0) + delta);
-    RUN.qShownAt = now;
-  }
-
   v.innerHTML = `
   <div class="run">
     <header class="rtop">
       <button class="rbtn" id="quit" aria-label="退出练习">← 退出</button>
       <div class="rtitle"><b>${esc(RUN.title)}</b><span id="pos">1/${total}</span></div>
-      <span class="timer" id="timer">${isReview ? '解析' : '0:00'}</span>
+      ${isReview ? '<span class="timer">解析</span>' : '<button class="rbtn timer" id="timer" aria-label="暂停计时"></button>'}
       <button class="rbtn" id="star">☆ 收藏</button>
     </header>
     <div class="rprog"><i id="pbar"></i></div>
@@ -3398,23 +3420,76 @@ route(/^\/run$/, async v => {
       <button id="pad" aria-pressed="false"><i>✎</i>草稿</button>
       <button id="next"><i>›</i><span id="nextt">下一题</span></button>
     </footer>
+    <div class="rpause" id="rpause" hidden><b>已暂停</b><span id="pausedAt"></span><button class="btn primary" id="unpause">继续做题</button></div>
   </div>`;
   const pane = $('#rq'), matPane = $('#rmat'), main = $('#rmain'), box = $('#qbox');
 
-  const tick = () => { const t = $('#timer'); if (t) t.textContent = hhmmss(Date.now() - RUN.t0); };
-  if (!isReview) { tick(); TIMER = setInterval(tick, 1000); }
+  let cur = null;          // 屏幕上这道题 { i, q }；新题到位前为 null，旧题不能再作答
+
+  /* ---- 计时：只算页面可见、没暂停、题目已显示且还没判分的时间 ---- */
+  let last = performance.now(), savedAt = last, paused = false, asking = false;
+  function showTime() {
+    const t = $('#timer');
+    if (!t) return;
+    const used = sumSec(RUN.qSec), left = RUN.limit - used;
+    const text = !RUN.limit ? hhmmss(used * 1000) : left > 0 ? '剩 ' + hhmmss(Math.ceil(left) * 1000) : '超时 ' + hhmmss(-left * 1000);
+    if (t.textContent !== text) t.textContent = text;
+    t.classList.toggle('low', !!RUN.limit && left <= 300);
+    t.disabled = !!RUN.done;
+  }
+  function tick() {
+    const now = performance.now(), d = now - last;
+    last = now;
+    if (!RUN || RUN.done || isReview) return;
+    // 间隔异常大说明设备休眠过，这段不算
+    if (!document.hidden && !paused && cur && !RUN.judged[cur.i] && d < 3000) {
+      RUN.qSec[cur.i] = Math.round(((Number(RUN.qSec[cur.i]) || 0) + d / 1000) * 1000) / 1000;
+    }
+    showTime();
+    if (now - savedAt > 10000) { savedAt = now; keepTime(); }
+    if (RUN.limit && !RUN.over && !asking && sumSec(RUN.qSec) >= RUN.limit) timeUp();
+  }
+  async function timeUp() {
+    asking = true;
+    closeLayers();
+    const r = await ask(`${RUN.limit / 60} 分钟到了`, `已答 ${countAns(RUN.ans)}/${total} 题。可以现在交卷，也可以继续做，超出的时间会单独显示。`, [['go', '继续做'], ['ok', '交卷', 'primary']]);
+    if (!RUN) return;
+    RUN.over = true; asking = false;
+    if (r === 'ok') { if (await finish()) showReport(); } else keepTime();
+  }
+  function keepTime() { saveRun(); if (isPaper) keepPaperTime(); }
+  function setPaused(on) {
+    if (RUN.done || paused === on) return;
+    tick();
+    paused = on;
+    if (on) { Scratchpad.toggle(false); $('#pausedAt').textContent = `第 ${RUN.idx + 1}/${total} 题 · 已用 ${hhmmss(sumSec(RUN.qSec) * 1000)}`; }
+    $('#rpause').hidden = !on;
+    $('.rmain').inert = on; $('.rfoot').inert = on;
+    $('#timer').classList.toggle('on', on);
+    $('#timer').setAttribute('aria-label', on ? '继续计时' : '暂停计时');
+    (on ? $('#unpause') : pane).focus({ preventScroll: true });
+    keepTime();
+  }
+  if (!isReview) {
+    $('#timer').onclick = () => setPaused(!paused);
+    $('#unpause').onclick = () => setPaused(false);
+    showTime(); TIMER = setInterval(tick, 500);
+  }
+  const onHide = () => { last = performance.now(); if (document.hidden && LEAVE) LEAVE(); };
+  document.addEventListener('visibilitychange', onHide);
 
   // 返回、关闭标签页、切到别的页面，都先存进度
-  LEAVE = () => {
-    if (RUN && !isReview && !RUN.done) { flushQTime(RUN.idx); saveRun(); if (isPaper) keepPaperTime(); }
+  LEAVE = gone => {
+    if (RUN && !isReview && !RUN.done) { if (!document.hidden) tick(); keepTime(); }
+    if (gone) document.removeEventListener('visibilitychange', onHide);
   };
   $('#quit').onclick = () => {
     const back = RUN.from && RUN.from !== '#/run' ? RUN.from : '#/home', keep = !RUN.done && countAns(RUN.ans) > 0;
-    LEAVE(); LEAVE = null;
+    const leave = LEAVE; LEAVE = null; leave(true);
     clearRun(); location.hash = back;
     if (keep) toast('进度已保存，可从首页继续');
   };
-  const verb = isPaper ? '交卷' : '结束练习';
+  const verb = instant ? '结束练习' : '交卷';
   async function submit() {
     if (RUN.done) { showReport(); return; }
     const un = RUN.locs.filter((_, i) => !RUN.ans[i]).length;
@@ -3425,14 +3500,15 @@ route(/^\/run$/, async v => {
   }
   const showReport = () => {
     const to = RUN.report || '#/history';
+    document.removeEventListener('visibilitychange', onHide);
     LEAVE = null; clearRun(); location.replace(to);
   };
 
   /* ---- 画题 ---- */
-  let cur = null;          // 屏幕上这道题 { i, q }；新题到位前为 null，旧题不能再作答
   let shown = -1, drawSeq = 0, matKey = '';
   async function draw() {
     const seq = ++drawSeq, run = RUN, i = run.idx, turned = shown !== i;
+    tick();
     cur = null;
     drawBars();
     if (turned) box.classList.add('loading');
@@ -3456,6 +3532,7 @@ route(/^\/run$/, async v => {
   }
 
   function paint(i, q, mat) {
+    tick();
     cur = { i, q };
     const sel = RUN.ans[i] || '', judged = !!RUN.judged[i], multi = q.a.length > 1;
     const key = mat ? [q.p, q.m, q.g].join('|') : '';
@@ -3491,7 +3568,7 @@ route(/^\/run$/, async v => {
         }).join('')}
       </div>
       ${multi && !judged ? `<div class="row" style="margin-top:14px"><button class="btn primary" id="ok"></button><span class="muted" style="font-size:12px">多选题：选完点确认</span></div>` : ''}
-      ${judged ? expHtml(q, sel) : ''}
+      ${judged ? expHtml(i, q, sel) : ''}
       <div class="kbd">快捷键：A–H 选择 · ← → 翻页 · 空格下一题</div>
     </div>`;
     wrapWide(box);
@@ -3525,7 +3602,7 @@ route(/^\/run$/, async v => {
     Scratchpad.mount($('.qcard', box), q.id);
   }
 
-  const expHtml = (q, sel) => {
+  const expHtml = (i, q, sel) => {
     const right = sel === q.a;
     const wRec = !right && sel ? Store.wrong()[q.id] : null;
     const reasonHtml = wRec ? `<div class="reason-box">
@@ -3537,7 +3614,8 @@ route(/^\/run$/, async v => {
     </div>` : '';
     return `<div class="exp">
       <div class="eh"><b>${right ? '✓ 回答正确' : (sel ? '✗ 回答错误' : '○ 未作答')}</b>
-        <span class="ans">正确答案 <b class="${right ? '' : 'no'}">${q.a}</b>${sel && !right ? ` · 你的答案 <b class="no">${sel}</b>` : ''}</span></div>
+        <span class="ans">正确答案 <b class="${right ? '' : 'no'}">${q.a}</b>${sel && !right ? ` · 你的答案 <b class="no">${sel}</b>` : ''}</span>
+        ${RUN.qSec[i] >= 0.5 ? `<span class="spent">本题用时 ${hhmmss(Math.round(RUN.qSec[i]) * 1000)}</span>` : ''}</div>
       ${reasonHtml}
       <div class="body" data-sp="exp">${q.e ? q.e.replace(/\n/g, '<br>') : '<i class="muted">（本题无解析）</i>'}</div>
     </div>`;
@@ -3573,14 +3651,13 @@ route(/^\/run$/, async v => {
   function judge(i, q) {
     const sel = RUN.ans[i] || '';
     if (!sel) { toast('请先选择答案'); return; }
-    flushQTime(i);
-    const sec = Math.max(0, Math.min(MAX_Q_SEC, RUN.qSec[i] || 0));
+    tick();
     const ok = sel === q.a;
     RUN.judged[i] = true;
     RUN.res[i] = ok ? 1 : 0;
-    Store.addLog(buildLogEntry(q, RUN.locs[i], sel, ok, sec, runMode, RUN.paper, Date.now()));
-    const removed = Store.markWrong(q, RUN.locs[i], ok);
-    if (ok && removed) toast('答对了，已移出错题本');
+    Store.addLog(buildLogEntry(q, RUN.locs[i], sel, ok, RUN.qSec[i], runMode, RUN.paper, Date.now()));
+    if (Store.markWrong(q, RUN.locs[i], ok)) toast(`连续做对 ${WRONG_CLEAR} 次，已移出错题本`);
+    else if (ok && Store.wrong()[q.id]) toast('答对了，再对 1 次移出错题本');
     const allJudged = RUN.locs.every((_, idx) => !!RUN.judged[idx]);
     saveRun(); syncNav(); draw().then(revealExp);
     GhSync.noteAnswered(false);
@@ -3594,7 +3671,7 @@ route(/^\/run$/, async v => {
     if (run.done || finishing) return false;
     finishing = true;
     try {
-      flushQTime(run.idx);
+      tick();
       const todo = run.locs.map((_, i) => i).filter(i => !run.judged[i] && run.ans[i]);
       const [qs, mods] = await Promise.all([getQs(todo.map(i => run.locs[i])), modsOf(run.locs)]);
       const now = Date.now();
@@ -3622,7 +3699,7 @@ route(/^\/run$/, async v => {
     } finally { finishing = false; }
   }
 
-  const paperRec = (run, ts) => ({ ans: run.ans, judged: run.judged, res: run.res, qSec: run.qSec, mark: run.mark, t0: run.t0, idx: run.idx, done: run.done, ts });
+  const paperRec = (run, ts) => ({ ans: run.ans, judged: run.judged, res: run.res, qSec: run.qSec, mark: run.mark, t0: run.t0, idx: run.idx, done: run.done, ts, ...(run.limit ? { limit: run.limit, over: !!run.over } : {}) });
   function savePaperProgress(run = RUN, ts = Date.now()) {
     if (run.paper == null) return;
     const p = Store.paperP(), rec = p[run.paper];
@@ -3710,9 +3787,8 @@ route(/^\/run$/, async v => {
 
   function go(i) {
     if (i < 0 || i >= total || i === RUN.idx) return;
-    flushQTime(RUN.idx);
+    tick();
     RUN.idx = i;
-    RUN.qShownAt = Date.now();
     if (isPaper) savePaperProgress();
     saveRun();
     draw();
@@ -3807,7 +3883,7 @@ route(/^\/run$/, async v => {
 
   document.onkeydown = e => {
     const tag = (e.target.tagName || '').toUpperCase();
-    if (tag === 'INPUT' || tag === 'TEXTAREA' || $('.layer')) return;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || $('.layer') || paused) return;
     if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;   // 复制、浏览器快捷键不能当成作答
     const k = e.key.toUpperCase();
     if (k.length === 1 && LETTERS.includes(k)) {
@@ -3924,7 +4000,7 @@ route(/^\/random$/, async (v, m, q) => {
   for (let i = pool.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [pool[i], pool[j]] = [pool[j], pool[i]]; }
   const locs = pool.slice(0, n);
   if (!locs.length) { location.hash = '#/home'; return; }
-  startRun('drill', fm === 'all' ? '随机练习' : '随机 · ' + MNAME[fm], locs, { from: '#/home', replace: true });
+  startRun('drill', fm === 'all' ? '随机练习' : '随机 · ' + MNAME[fm], locs, { from: '#/home', replace: true, judge: judgePref() });
 });
 
 /* ---------------- 单题深链 ---------------- */
