@@ -69,7 +69,7 @@ function setNs(name) { NS.cur = name ? '.u' + name : ''; }
 // 首次登录时，把登录前攒在本机的记录迁移到该账号名下（仅当账号里还没有数据）
 function migrateGuestToUser(name) {
   const ns = '.u' + name;
-  for (const k of ['wrong', 'star', 'log', 'paper']) {
+  for (const k of ['wrong', 'star', 'log', 'paper', 'deleted']) {
     const g = LS.getRaw('', k);
     if (!g) continue;
     const cur = LS.getRaw(ns, k);
@@ -84,6 +84,25 @@ const Store = {
   star: () => LS.get('star', {}),
   log: () => LS.get('log', []),
   paperP: () => LS.get('paper', {}),
+  deleted: () => normalizeDeleted(LS.get('deleted', null)),
+  markDeleted(kind, id, ts = Date.now()) {
+    if (kind !== 'wrong' && kind !== 'star') return;
+    if (id == null || id === '') return;
+    const d = Store.deleted();
+    const k = String(id);
+    d[kind][k] = Math.max(Number(d[kind][k] || 0), ts);
+    LS.set('deleted', d);
+  },
+  clearDeleted(kind, id) {
+    if (kind !== 'wrong' && kind !== 'star') return;
+    if (id == null || id === '') return;
+    const d = Store.deleted();
+    const k = String(id);
+    if (k in d[kind]) {
+      delete d[kind][k];
+      LS.set('deleted', d);
+    }
+  },
   addLog(rec) {
     const l = Store.log(); l.push(rec);
     LS.set('log', l.length > 30000 ? l.slice(-30000) : l);
@@ -94,16 +113,33 @@ const Store = {
     if (!ok) {
       w[q.id] = { n: ((w[q.id] || {}).n || 0) + 1, t: Date.now(), loc, m: q.m };
       LS.set('wrong', w);
+      Store.clearDeleted('wrong', q.id);
       Sync.touch();
       return false;
     }
-    if (w[q.id]) { delete w[q.id]; LS.set('wrong', w); Sync.touch(); return true; }
+    if (w[q.id]) {
+      delete w[q.id];
+      LS.set('wrong', w);
+      Store.markDeleted('wrong', q.id, Date.now());
+      Sync.touch();
+      return true;
+    }
     return false;
   },
   toggleStar(q, loc) {
     const s = Store.star();
-    if (s[q.id]) { delete s[q.id]; LS.set('star', s); Sync.touch(); return false; }
-    s[q.id] = { t: Date.now(), loc, m: q.m }; LS.set('star', s); Sync.touch(); return true;
+    if (s[q.id]) {
+      delete s[q.id];
+      LS.set('star', s);
+      Store.markDeleted('star', q.id, Date.now());
+      Sync.touch();
+      return false;
+    }
+    s[q.id] = { t: Date.now(), loc, m: q.m };
+    LS.set('star', s);
+    Store.clearDeleted('star', q.id);
+    Sync.touch();
+    return true;
   },
 };
 
@@ -229,31 +265,92 @@ const Sync = {
   },
 };
 
-function mergeMap(local, remote) {
-  const out = { ...local };
+function normalizeDeleted(raw) {
+  const out = { wrong: {}, star: {} };
+  if (!raw || typeof raw !== 'object') return out;
+  for (const kind of ['wrong', 'star']) {
+    const src = raw[kind];
+    if (!src || typeof src !== 'object' || Array.isArray(src)) continue;
+    for (const [k, ts] of Object.entries(src)) {
+      const n = Number(ts);
+      if (Number.isFinite(n) && n > 0) out[kind][String(k)] = n;
+    }
+  }
+  return out;
+}
+
+function mergeDeleted(localDel, remoteDel) {
+  const l = normalizeDeleted(localDel);
+  const r = normalizeDeleted(remoteDel);
+  const out = { wrong: { ...l.wrong }, star: { ...l.star } };
+  for (const kind of ['wrong', 'star']) {
+    for (const [k, ts] of Object.entries(r[kind])) {
+      if (!out[kind][k] || ts > out[kind][k]) out[kind][k] = ts;
+    }
+  }
+  return out;
+}
+
+function mergeMap(local, remote, deletedMap) {
+  const out = {};
+  for (const [k, v] of Object.entries(local || {})) {
+    if (v && typeof v === 'object') out[k] = { ...v };
+  }
   for (const [k, v] of Object.entries(remote || {})) {
+    if (!v || typeof v !== 'object') continue;
     const cur = out[k];
-    if (!cur) { out[k] = v; continue; }
-    const newer = (v && v.t || 0) > (cur.t || 0) ? v : cur;
-    out[k] = { ...newer, n: Math.max(v && v.n || 1, cur.n || 1) };
+    if (!cur) { out[k] = { ...v }; continue; }
+    const newer = (v.t || 0) > (cur.t || 0) ? v : cur;
+    const merged = { ...newer };
+    if ('n' in cur || 'n' in v) merged.n = Math.max(v.n || 1, cur.n || 1);
+    out[k] = merged;
+  }
+  // 仅当存在明确删除时间戳（tombstone）且删除时间晚于条目修改时间时才移除，绝不把本地缺失当成删除
+  if (deletedMap && typeof deletedMap === 'object') {
+    for (const [k, delTs] of Object.entries(deletedMap)) {
+      const ts = Number(delTs);
+      if (!Number.isFinite(ts) || ts <= 0) continue;
+      if (out[k] && ts > (out[k].t || 0)) delete out[k];
+    }
+  }
+  return out;
+}
+
+function pruneDeleted(deletedMap, liveMap) {
+  const out = {};
+  for (const [k, delTs] of Object.entries(deletedMap || {})) {
+    const ts = Number(delTs);
+    if (!Number.isFinite(ts) || ts <= 0) continue;
+    const live = liveMap && liveMap[k];
+    if (live && (live.t || 0) >= ts) continue;
+    out[k] = ts;
   }
   return out;
 }
 
 function mergeLogs(local, remote) {
   const seen = new Set(), out = [];
-  for (const r of [...(local || []), ...(remote || [])]) {
-    if (!r || !r.id) continue;
-    const key = r.id + '|' + r.t;
+  const rArr = Array.isArray(remote) ? remote : [];
+  const lArr = Array.isArray(local) ? local : [];
+  for (const r of [...lArr, ...rArr]) {
+    if (!r || typeof r !== 'object') continue;
+    const qid = r.id != null ? r.id : r.qid;
+    if (qid == null) continue;
+    const ts = r.t != null ? r.t : (r.ts != null ? r.ts : 0);
+    const key = String(qid) + '|' + String(ts);
     if (seen.has(key)) continue;
     seen.add(key); out.push(r);
   }
-  out.sort((a, b) => (a.t || 0) - (b.t || 0));
-  return out.length > 30000 ? out.slice(-30000) : out;
+  out.sort((a, b) => (a.t ?? a.ts ?? 0) - (b.t ?? b.ts ?? 0));
+  const cap = Math.max(30000, rArr.length);
+  return out.length > cap ? out.slice(-cap) : out;
 }
 
 function mergePaper(local, remote) {
-  const out = { ...(local || {}) };
+  const out = {};
+  for (const [k, v] of Object.entries(local || {})) {
+    if (v && typeof v === 'object') out[k] = v;
+  }
   for (const [k, v] of Object.entries(remote || {})) {
     if (!v || typeof v !== 'object') continue;
     const cur = out[k];
@@ -267,6 +364,54 @@ function mergePaper(local, remote) {
     }
   }
   return out;
+}
+
+function isRecordSetEmpty(snap) {
+  if (!snap || typeof snap !== 'object') return true;
+  const logLen = Array.isArray(snap.log) ? snap.log.length : 0;
+  const wLen = snap.wrong && typeof snap.wrong === 'object' ? Object.keys(snap.wrong).length : 0;
+  const sLen = snap.star && typeof snap.star === 'object' ? Object.keys(snap.star).length : 0;
+  const pLen = snap.paper && typeof snap.paper === 'object' ? Object.keys(snap.paper).length : 0;
+  return logLen === 0 && wLen === 0 && sLen === 0 && pLen === 0;
+}
+
+function validateMergeSafety(remote, merged) {
+  if (!merged || !Array.isArray(merged.log) || !merged.wrong || !merged.star || !merged.paper) {
+    return { ok: false, message: '安全校验失败：合并结果数据结构异常，已中止写入以保护云端数据。' };
+  }
+  if (!remote) return { ok: true };
+  const rLogLen = Array.isArray(remote.log) ? remote.log.length : 0;
+  if (merged.log.length < rLogLen) {
+    return {
+      ok: false,
+      message: `安全校验拦截：合并后作答日志条数（${merged.log.length}）少于云端（${rLogLen}），已中止推送，未覆盖云端历史。`,
+    };
+  }
+  const rPaperKeys = Object.keys(remote.paper || {});
+  const mPaperKeys = Object.keys(merged.paper || {});
+  if (mPaperKeys.length < rPaperKeys.length) {
+    return {
+      ok: false,
+      message: `安全校验拦截：合并后套卷进度数量（${mPaperKeys.length}）少于云端（${rPaperKeys.length}），已中止推送，未覆盖云端历史。`,
+    };
+  }
+  const del = normalizeDeleted(merged.deleted);
+  for (const kind of ['wrong', 'star']) {
+    const rMap = remote[kind] || {};
+    const mMap = merged[kind] || {};
+    for (const [k, rv] of Object.entries(rMap)) {
+      if (k in mMap) continue;
+      const delTs = del[kind][k] || 0;
+      const rTs = (rv && rv.t) || 0;
+      if (!(delTs > rTs)) {
+        return {
+          ok: false,
+          message: `安全校验拦截：检测到云端 ${kind === 'wrong' ? '错题本' : '收藏'} 记录缺失且无有效删除凭证，已中止推送，未覆盖云端历史。`,
+        };
+      }
+    }
+  }
+  return { ok: true };
 }
 
 /* ---------------- GitHub 私有库同步（纯静态本地模式） ---------------- */
@@ -382,7 +527,7 @@ const GhSync = {
     if (status === 404) return context === 'file'
       ? '远端尚未创建进度文件，可先点击「推送同步」自动创建。'
       : '找不到该仓库或当前 Token 无访问权限，请核对仓库名（owner/repo）与 Token 授权仓库。';
-    if (status === 409) return '远端文件刚刚发生变更（冲突），请重试。';
+    if (status === 409) return '远端文件在本次同步期间已被其他设备修改（409 Conflict），为防覆盖已中止写入，请重新点击同步。';
     if (status === 422) return '提交参数无效，请检查文件路径是否正确' + msg;
     return `GitHub API 请求失败（HTTP ${status}）${msg}`;
   },
@@ -446,6 +591,7 @@ const GhSync = {
       star: src.star && typeof src.star === 'object' && !Array.isArray(src.star) ? src.star : {},
       log: Array.isArray(src.log) ? src.log : [],
       paper: src.paper && typeof src.paper === 'object' && !Array.isArray(src.paper) ? src.paper : {},
+      deleted: normalizeDeleted(src.deleted),
     };
   },
 
@@ -457,18 +603,22 @@ const GhSync = {
       star: Store.star(),
       log: Store.log(),
       paper: Store.paperP(),
+      deleted: Store.deleted(),
     };
   },
 
-  mergeIntoLocal(remote) {
-    const nw = mergeMap(Store.wrong(), remote.wrong);
-    const ns = mergeMap(Store.star(), remote.star);
-    const nl = mergeLogs(Store.log(), remote.log);
-    const np = mergePaper(Store.paperP(), remote.paper);
-    LS.set('wrong', nw);
-    LS.set('star', ns);
-    LS.set('log', nl);
-    LS.set('paper', np);
+  computeMerged(remote) {
+    const local = this.localSnapshot();
+    if (!remote) return local;
+    const mergedDel = mergeDeleted(local.deleted, remote.deleted);
+    const nw = mergeMap(local.wrong, remote.wrong, mergedDel.wrong);
+    const ns = mergeMap(local.star, remote.star, mergedDel.star);
+    const nl = mergeLogs(local.log, remote.log);
+    const np = mergePaper(local.paper, remote.paper);
+    const nd = {
+      wrong: pruneDeleted(mergedDel.wrong, nw),
+      star: pruneDeleted(mergedDel.star, ns),
+    };
     return {
       schemaVersion: 1,
       updatedAt: new Date().toISOString(),
@@ -476,7 +626,22 @@ const GhSync = {
       star: ns,
       log: nl,
       paper: np,
+      deleted: nd,
     };
+  },
+
+  applySnapshotToLocal(snap) {
+    LS.set('wrong', snap.wrong || {});
+    LS.set('star', snap.star || {});
+    LS.set('log', Array.isArray(snap.log) ? snap.log : []);
+    LS.set('paper', snap.paper || {});
+    LS.set('deleted', normalizeDeleted(snap.deleted));
+    return snap;
+  },
+
+  mergeIntoLocal(remote) {
+    const merged = this.computeMerged(remote);
+    return this.applySnapshotToLocal(merged);
   },
 
   async fetchRemoteFile(t) {
@@ -484,22 +649,37 @@ const GhSync = {
     const r = await this.apiJson(url, { headers: this.headers(t.token), cache: 'no-store' });
     if (r.status === 404) return { ok: true, exists: false, sha: null, data: null };
     if (!r.ok) return { ok: false, message: r.error || this.explainHttp(r.status, r.data, 'file') };
-    if (!r.data || !r.data.sha) return { ok: false, message: '远端返回格式异常，缺少文件 sha。' };
+    if (!r.data || !r.data.sha) return { ok: false, message: '远端返回格式异常，缺少文件 sha，已中止同步。' };
 
     let contentStr = '';
     if (r.data.content) {
-      contentStr = b64ToUtf8(r.data.content);
+      try { contentStr = b64ToUtf8(r.data.content); }
+      catch (e) { return { ok: false, message: '远端文件 Base64 解码失败，已中止同步以防覆盖。' }; }
     } else if (r.data.download_url) {
-      const dr = await fetch(r.data.download_url, { headers: this.headers(t.token), cache: 'no-store' });
-      if (!dr.ok) return { ok: false, message: `读取远端大文件失败（HTTP ${dr.status}）。` };
+      let dr;
+      try {
+        dr = await fetch(r.data.download_url, { headers: this.headers(t.token), cache: 'no-store' });
+      } catch (e) {
+        return { ok: false, message: '读取远端大文件网络失败，已中止同步以防覆盖。' };
+      }
+      if (!dr.ok) return { ok: false, message: `读取远端大文件失败（HTTP ${dr.status}），已中止同步。` };
       contentStr = await dr.text();
+    } else {
+      return { ok: false, message: '无法读取远端文件内容，已中止同步以防覆盖。' };
     }
+
+    if (!contentStr.trim()) {
+      return { ok: false, message: '远端文件内容为空，已中止同步以防误覆盖。' };
+    }
+
     let parsed = null;
-    if (contentStr.trim()) {
-      try { parsed = JSON.parse(contentStr); }
-      catch (e) { return { ok: false, message: '远端文件内容不是合法 JSON，请检查仓库文件。' }; }
+    try { parsed = JSON.parse(contentStr); }
+    catch (e) { return { ok: false, message: '远端文件内容不是合法 JSON，已中止同步以防覆盖。' }; }
+
+    const norm = this.parsePayload(parsed);
+    if (!norm) {
+      return { ok: false, message: '远端文件缺少有效学习记录字段（wrong / star / log / paper），已中止同步以防覆盖。' };
     }
-    const norm = parsed ? this.parsePayload(parsed) : null;
     return { ok: true, exists: true, sha: r.data.sha, data: norm };
   },
 
@@ -508,34 +688,64 @@ const GhSync = {
     if (!t.ok) return { ok: false, message: t.error };
     const url = `https://api.github.com/repos/${encodeURIComponent(t.owner)}/${encodeURIComponent(t.repoName)}/contents/${t.encodedPath}`;
 
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const rf = await this.fetchRemoteFile(t);
-      if (!rf.ok) return rf;
+    // 1. 写前强制先 GET 拉取远端文件；仅明确返回 404 时才允许新建，任何其他错误立即中止
+    const rf = await this.fetchRemoteFile(t);
+    if (!rf.ok) return rf;
 
-      const merged = rf.data ? this.mergeIntoLocal(rf.data) : this.localSnapshot();
-      const now = Date.now();
-      const body = {
-        message: `同步刷题进度 ${fmtDateTime(now)}`,
-        content: utf8ToB64(JSON.stringify(merged, null, 2)),
+    const localSnap = this.localSnapshot();
+
+    // 2. 空缓存 / 远端非空安全保护：本地记录为空且远端已有记录时，直接拦截推送并恢复云端到本地
+    if (rf.exists && rf.data && isRecordSetEmpty(localSnap) && !isRecordSetEmpty(rf.data)) {
+      const restored = {
+        schemaVersion: 1,
+        updatedAt: new Date().toISOString(),
+        wrong: { ...(rf.data.wrong || {}) },
+        star: { ...(rf.data.star || {}) },
+        log: Array.isArray(rf.data.log) ? rf.data.log.slice() : [],
+        paper: { ...(rf.data.paper || {}) },
+        deleted: normalizeDeleted(rf.data.deleted),
       };
-      if (rf.sha) body.sha = rf.sha;
-
-      const pr = await this.apiJson(url, {
-        method: 'PUT',
-        headers: { ...this.headers(t.token), 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-      if (pr.status === 409 && attempt === 0) continue;
-      if (!pr.ok) return { ok: false, message: pr.error || this.explainHttp(pr.status, pr.data, 'file') };
-
-      this.save({ lastSyncAt: now, lastAction: 'push', dirty: 0, verified: true });
+      this.applySnapshotToLocal(restored);
+      this.save({ lastSyncAt: Date.now(), lastAction: 'restore', dirty: 0, verified: true });
       syncNav();
       return {
         ok: true,
-        message: `推送成功！已${rf.exists ? '先合并远端再写入' : '创建'} ${t.repo}/${t.path}（作答 ${fmt(merged.log.length)} 条，错题 ${Object.keys(merged.wrong).length} 题，收藏 ${Object.keys(merged.star).length} 题）。`,
+        restored: true,
+        message: `检测到本地记录为空，已自动为你从云端恢复记录，未覆盖云端（作答 ${fmt(restored.log.length)} 条，错题 ${Object.keys(restored.wrong).length} 题，收藏 ${Object.keys(restored.star).length} 题，套卷 ${Object.keys(restored.paper).length} 套）。`,
       };
     }
-    return { ok: false, message: '远端持续发生冲突，请稍后重试。' };
+
+    // 3. 并集合并 + 写前断言熔断校验
+    if (rf.exists && !rf.sha) {
+      return { ok: false, message: '缺少远端文件 sha，已中止写入以防覆盖。' };
+    }
+    const merged = rf.exists && rf.data ? this.computeMerged(rf.data) : localSnap;
+    const safety = validateMergeSafety(rf.data, merged);
+    if (!safety.ok) return safety;
+
+    const now = Date.now();
+    const body = {
+      message: `同步刷题进度 ${fmtDateTime(now)}`,
+      content: utf8ToB64(JSON.stringify(merged, null, 2)),
+    };
+    if (rf.exists) body.sha = rf.sha;
+
+    // 4. 携带 sha 乐观锁写入，遇 409 Conflict 立即中止并提示重新同步，绝不强覆
+    const pr = await this.apiJson(url, {
+      method: 'PUT',
+      headers: { ...this.headers(t.token), 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (!pr.ok) return { ok: false, message: pr.error || this.explainHttp(pr.status, pr.data, 'file') };
+
+    // 5. 推送成功后回写合并后的完整数据到本地，确保双端一致
+    this.applySnapshotToLocal(merged);
+    this.save({ lastSyncAt: now, lastAction: 'push', dirty: 0, verified: true });
+    syncNav();
+    return {
+      ok: true,
+      message: `推送成功！已${rf.exists ? '先合并远端再写入' : '创建'} ${t.repo}/${t.path}（作答 ${fmt(merged.log.length)} 条，错题 ${Object.keys(merged.wrong).length} 题，收藏 ${Object.keys(merged.star).length} 题，套卷 ${Object.keys(merged.paper).length} 套）。`,
+    };
   },
 
   async pullSync() {
@@ -1045,7 +1255,14 @@ route(/^\/wrong$/, async v => {
   </div>
   <div id="list"></div>`;
   $('#redo').onclick = () => startRun('drill', '错题重做', ids.map(id => w[id].loc).filter(x => x != null));
-  $('#clear').onclick = () => { if (confirm('确定清空错题本？')) { LS.set('wrong', {}); Sync.touch(); nav(); } };
+  $('#clear').onclick = () => {
+    if (!confirm('确定清空错题本？')) return;
+    const now = Date.now();
+    Object.keys(Store.wrong()).forEach(id => Store.markDeleted('wrong', id, now));
+    LS.set('wrong', {});
+    Sync.touch();
+    nav();
+  };
   if (!ids.length) { $('#list').innerHTML = '<div class="empty"><div class="big">○</div><p>还没有错题，去做几道题吧</p><a class="btn primary" href="#/drill">开始练习</a></div>'; return; }
 
   const qs = await getQs(ids.map(id => w[id].loc));
@@ -1060,7 +1277,14 @@ route(/^\/wrong$/, async v => {
   $('#list').onclick = e => {
     const b = e.target.closest('button'); if (!b) return;
     if (b.dataset.do != null) startRun('drill', '错题重做', [+b.dataset.do]);
-    if (b.dataset.del) { const ww = Store.wrong(); delete ww[b.dataset.del]; LS.set('wrong', ww); Sync.touch(); nav(); }
+    if (b.dataset.del) {
+      const ww = Store.wrong();
+      delete ww[b.dataset.del];
+      LS.set('wrong', ww);
+      Store.markDeleted('wrong', b.dataset.del, Date.now());
+      Sync.touch();
+      nav();
+    }
   };
 });
 
@@ -1078,7 +1302,14 @@ route(/^\/star$/, async v => {
   $('#list').onclick = e => {
     const b = e.target.closest('button'); if (!b) return;
     if (b.dataset.do != null) startRun('drill', '收藏重做', [+b.dataset.do]);
-    if (b.dataset.del) { const ss = Store.star(); delete ss[b.dataset.del]; LS.set('star', ss); Sync.touch(); nav(); }
+    if (b.dataset.del) {
+      const ss = Store.star();
+      delete ss[b.dataset.del];
+      LS.set('star', ss);
+      Store.markDeleted('star', b.dataset.del, Date.now());
+      Sync.touch();
+      nav();
+    }
   };
 });
 
@@ -1186,7 +1417,8 @@ function renderGhSync(v) {
           <button class="btn primary" type="button" id="ghPush">推送同步（本地 → GitHub）</button>
           <button class="btn" type="button" id="ghPull">拉取同步（GitHub → 本地）</button>
         </div>
-        <p class="gh-note">合并规则：作答日志（log）按 <code>题号 + 时间戳</code> 去重合并；错题本（wrong）、收藏（star）、套卷进度（paper）按最新时间戳保留。</p>
+        <p class="gh-note">采用安全合并同步，本地清空缓存后点击推送也不会覆盖云端历史（会自动从云端恢复）；且每次同步在 GitHub 私有库均保留完整 commit 历史可随时回滚。</p>
+        <p class="gh-note">合并规则：作答日志（log）严格只增不减并集去重合并；错题本（wrong）、收藏（star）、套卷进度（paper）默认并集保留云端历史，仅明确记录的移除/取消收藏操作才按时间戳同步删除。</p>
         <div id="ghMsg" class="gh-msg ${feedback ? 'on ' + feedback.kind : ''}">${feedback ? esc(feedback.text) : ''}</div>
       </div>
 
@@ -1300,8 +1532,8 @@ function renderGhSync(v) {
       setMsg('info', '正在拉取远端最新记录并合并推送到 GitHub…');
       const res = await GhSync.pushSync();
       setBusy(false);
-      feedback = { kind: res.ok ? 'ok' : 'err', text: res.message };
-      toast(res.ok ? '推送同步完成' : '推送失败');
+      feedback = { kind: res.ok ? (res.restored ? 'info' : 'ok') : 'err', text: res.message };
+      toast(res.ok ? (res.restored ? '已从云端自动恢复记录' : '推送同步完成') : '推送已中止');
       draw();
     };
 
@@ -1574,8 +1806,8 @@ route(/^\/stats$/, async v => {
     toast('已导出学习记录');
   };
   $('#reset').onclick = () => {
-    if (!confirm('将清空作答记录、错题本、收藏，确定？')) return;
-    ['wrong', 'star', 'log', 'paper'].forEach(k => localStorage.removeItem(LS.key(k)));
+    if (!confirm('将清空本机作答记录、错题本、收藏，确定？（不会删除 GitHub 云端历史）')) return;
+    ['wrong', 'star', 'log', 'paper', 'deleted'].forEach(k => localStorage.removeItem(LS.key(k)));
     Sync.touch();
     nav();
   };
