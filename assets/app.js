@@ -1385,9 +1385,9 @@ const GhSync = {
   parsePayload(raw) {
     if (!raw || typeof raw !== 'object') return null;
     const src = (raw.data && typeof raw.data === 'object' && !Array.isArray(raw.data)) ? raw.data : raw;
-    const hasAny = ('wrong' in src) || ('star' in src) || ('log' in src) || ('paper' in src) || ('paperHistory' in src) || ('drillHistory' in src);
+    const hasAny = ('wrong' in src) || ('star' in src) || ('log' in src) || ('paper' in src) || ('paperHistory' in src) || ('drillHistory' in src) || ('runs' in src);
     if (!hasAny) return null;
-    return {
+    const out = {
       wrong: src.wrong && typeof src.wrong === 'object' && !Array.isArray(src.wrong) ? src.wrong : {},
       star: src.star && typeof src.star === 'object' && !Array.isArray(src.star) ? src.star : {},
       log: Array.isArray(src.log) ? src.log : [],
@@ -1397,6 +1397,8 @@ const GhSync = {
       prefs: normalizePrefs(src.prefs, src.lastPaper ?? null),
       deleted: normalizeDeleted(src.deleted),
     };
+    if (src.runs && typeof src.runs === 'object' && !Array.isArray(src.runs)) out.runs = src.runs;
+    return out;
   },
 
   localSnapshot() {
@@ -1467,13 +1469,16 @@ const GhSync = {
     if (!r.data || !r.data.sha) return { ok: false, message: '远端返回格式异常，缺少文件 sha，已中止同步。' };
 
     let contentStr = '';
-    if (r.data.content) {
+    if (r.data.content && r.data.encoding !== 'none') {
       try { contentStr = b64ToUtf8(r.data.content); }
       catch (e) { return { ok: false, message: '远端文件 Base64 解码失败，已中止同步以防覆盖。' }; }
-    } else if (r.data.download_url) {
+    } else if (r.data.encoding === 'none' || r.data.download_url || r.data.size > 0) {
       let dr;
       try {
-        dr = await fetch(r.data.download_url, { headers: this.headers(t.token), cache: 'no-store' });
+        dr = await fetch(url, {
+          headers: { ...this.headers(t.token), Accept: 'application/vnd.github.raw+json' },
+          cache: 'no-store',
+        });
       } catch (e) {
         return { ok: false, message: '读取远端大文件网络失败，已中止同步以防覆盖。' };
       }
@@ -1644,6 +1649,8 @@ const GhSync = {
 
   exportJson() {
     const snap = this.localSnapshot();
+    const runs = backupRuns();
+    if (Object.keys(runs).length) snap.runs = runs;
     const blob = new Blob([JSON.stringify(snap, null, 2)], { type: 'application/json' });
     const a = document.createElement('a');
     const url = URL.createObjectURL(blob);
@@ -1663,11 +1670,26 @@ const GhSync = {
       return { ok: false, message: '导入失败：未找到有效的记录字段（wrong / star / log / paper）。' };
     }
     const merged = this.mergeIntoLocal(parsed);
+    let runCount = 0;
+    if (parsed.runs) {
+      const doneIds = new Set((merged.drillHistory || []).map(x => x && x.rid).filter(Boolean));
+      const clean = {};
+      for (const [k, v] of Object.entries(parsed.runs)) {
+        if (!v || typeof v !== 'object' || !Array.isArray(v.locs) || !v.locs.length || v.done) continue;
+        const r = normalizeRun({ ...v, id: v.id || k, from: undefined });
+        if (r && r.id && !doneIds.has(r.id) && countAns(r.ans)) clean[r.id] = r;
+      }
+      if (Object.keys(clean).length) {
+        const nextRuns = mergeRuns(Runs.all(), clean);
+        if (JSON.stringify(nextRuns) !== Held.text(LS.key('runs'))) LS.set('runs', nextRuns);
+        runCount = Object.keys(nextRuns).length;
+      }
+    }
     this.markDirty();
     syncNav();
     return {
       ok: true,
-      message: `导入并合并成功！当前共 ${fmt(merged.log.length)} 条作答、${Object.keys(merged.wrong).length} 道错题、${Object.keys(merged.star).length} 道收藏、${Object.keys(merged.paper).length} 套卷进度。`,
+      message: `导入并合并成功！当前共 ${fmt(merged.log.length)} 条作答、${Object.keys(merged.wrong).length} 道错题、${Object.keys(merged.star).length} 道收藏、${Object.keys(merged.paper).length} 套卷进度${runCount ? `、${runCount} 份未完专项` : ''}。`,
     };
   },
 };
@@ -1694,6 +1716,34 @@ const Runs = {
   },
 };
 const isDrill = run => run.kind !== 'paper' && run.kind !== 'review';
+// 导出本地备份时收集未交专项：优先读 Runs.all()（含写满时暂存在内存/Held 的），再补当前内存或 sessionStorage 里的活动专项
+function backupRuns() {
+  const out = {};
+  for (const [id, x] of Object.entries(Runs.all())) {
+    if (x && typeof x === 'object' && Array.isArray(x.locs) && x.locs.length && !x.done && countAns(x.ans)) out[id] = x;
+  }
+  const extra = [];
+  if (RUN && isDrill(RUN) && !RUN.done && countAns(RUN.ans)) extra.push(RUN);
+  try {
+    const ss = normalizeRun(JSON.parse(sessionStorage.getItem('xc.run') || 'null'));
+    if (ss && isDrill(ss) && !ss.done && countAns(ss.ans)) extra.push(ss);
+  } catch (e) {}
+  for (const r of extra) {
+    if (!r.id || Runs.gone(r.id) || !Array.isArray(r.locs) || !r.locs.length) continue;
+    const clean = { ...r, from: undefined };
+    out[r.id] = out[r.id] ? mergeAttempt(out[r.id], clean) : clean;
+  }
+  return out;
+}
+function nextRestartTs(old) {
+  let t = Date.now();
+  if (!old || typeof old !== 'object') return t;
+  for (const v of [old.ts, old.t0, old.rs, old.nav, ...Object.values(old.at || {})]) {
+    const n = Number(v) || 0;
+    if (n >= t) t = n + 1;
+  }
+  return t;
+}
 const paperRec = run => ({ ans: run.ans, judged: run.judged, res: run.res, qSec: run.qSec, mark: run.mark, t0: run.t0, idx: run.idx, done: !!run.done, ts: run.ts,
   ...(run.limit ? { limit: run.limit, over: !!run.over } : {}), ...(run.rs ? { rs: run.rs } : {}), ...(run.done ? {} : { at: run.at, nav: run.nav }) });
 let GONE = null;     // 这份练习已在别处结束时：{ to, msg }
@@ -1732,8 +1782,12 @@ function saveRun(touch, theirs) {
   try { sessionStorage.setItem('xc.run', JSON.stringify(run)); } catch (e) {}
   return true;
 }
-// 记下某题（'m'+题序 为存疑）的改动时间。设备时钟回拨时也保证比上一次晚
-function stamp(run, k) { run.at[k] = Math.max(Date.now(), (run.at[k] || 0) + 1); run.nav = Math.max(Date.now(), (run.nav || 0) + 1); }
+// 记下某题（'m'+题序 为存疑）的改动时间。设备时钟回拨时也保证比上一次晚、且不早于本轮重新开始时间
+function stamp(run, k) {
+  const floor = run.rs || 0;
+  run.at[k] = Math.max(Date.now(), floor, (run.at[k] || 0) + 1);
+  run.nav = Math.max(Date.now(), floor, (run.nav || 0) + 1);
+}
 function clearRun() { RUN = null; try { sessionStorage.removeItem('xc.run'); } catch (e) {} }
 // 旧版会话缺字段时补齐
 function normalizeRun(run) {
@@ -1767,7 +1821,7 @@ function loadRun() {
   }
 }
 function startRun(kind, title, locs, opt = {}) {
-  const now = Date.now();
+  const now = Math.max(Date.now(), opt.rs || 0);
   RUN = normalizeRun({
     id: 'r' + now + Math.random().toString(36).slice(2, 6),
     kind,
@@ -2876,7 +2930,7 @@ route(/^\/paper\/(\d+)$/, async (v, m) => {
   // 选好计时方式才真正重新开始；这时写下带重新开始时间的新进度，其他设备的旧答案不会再并进来
   const begin = async again => {
     const r = await ask('这次怎么计时？', '只计算你停在题目上的时间，切到后台或暂停时不走。', [['free', '不限时'], ['limit', `${PAPER_LIMIT / 60} 分钟倒计时`, 'primary']]);
-    if (r) openPaper(idx, true, r === 'limit' ? PAPER_LIMIT : 0, again ? Date.now() : 0);
+    if (r) openPaper(idx, true, r === 'limit' ? PAPER_LIMIT : 0, again ? nextRestartTs(Store.paperP()[idx]) : 0);
   };
   $('#all').onclick = () => (prog && prog.done ? restart() : answered ? openPaper(idx) : begin());
   $$('[data-c]', v).forEach(el => el.onclick = () => {
@@ -3389,9 +3443,10 @@ function renderGhSync(v) {
 
     $('#ghExport', v).onclick = () => {
       const snap = GhSync.exportJson();
+      const rn = snap.runs ? Object.keys(snap.runs).length : 0;
       feedback = {
         kind: 'ok',
-        text: `已导出本地记录（作答 ${fmt(snap.log.length)} 条，错题 ${Object.keys(snap.wrong).length} 题，收藏 ${Object.keys(snap.star).length} 题，套卷进度 ${Object.keys(snap.paper).length} 套）。`,
+        text: `已导出本地记录（作答 ${fmt(snap.log.length)} 条，错题 ${Object.keys(snap.wrong).length} 题，收藏 ${Object.keys(snap.star).length} 题，套卷进度 ${Object.keys(snap.paper).length} 套${rn ? `，未完专项 ${rn} 份` : ''}）。`,
       };
       toast('已导出 JSON 文件');
       draw();
@@ -4043,7 +4098,7 @@ route(/^\/run$/, async v => {
         todo = need();
       }
       // 从这里到写完不再等待，别的标签页插不进来
-      const now = Date.now();
+      const now = Math.max(Date.now(), (run.ts || 0) + 1, (run.rs || 0) + 1, (run.t0 || 0) + 1);
       Store.addLogs(todo.map((i, k) => {
         const q = got.get(i), ok = run.ans[i] === q.a;
         run.res[i] = ok ? 1 : 0;

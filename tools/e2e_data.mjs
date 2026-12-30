@@ -16,13 +16,25 @@ const browser = await pw[ENGINE].launch({ executablePath: process.env.CHROME || 
 const errors = [];
 
 function makeCloud(init) {
-  const c = { text: init ? JSON.stringify({ schemaVersion: 2, wrong: {}, star: {}, log: [], paper: {}, paperHistory: [], drillHistory: [], ...init }) : null, sha: 's0', puts: 0, putDelay: 0, putting: false };
+  const c = { text: init ? JSON.stringify({ schemaVersion: 2, wrong: {}, star: {}, log: [], paper: {}, paperHistory: [], drillHistory: [], ...init }) : null, sha: 's0', puts: 0, putDelay: 0, putting: false, large: false, rawFail: false, rawGets: 0 };
   c.data = () => c.text && JSON.parse(c.text);
   c.handle = async rt => {
     const q = rt.request(), headers = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': '*' };
     const send = (status, json) => rt.fulfill({ status, headers, json }).catch(() => {});
     if (q.method() === 'OPTIONS') return rt.fulfill({ status: 204, headers });
-    if (q.method() === 'GET') return c.text ? send(200, { sha: c.sha, size: c.text.length, content: Buffer.from(c.text).toString('base64') }) : send(404, { message: 'Not Found' });
+    if (q.method() === 'GET') {
+      if (!c.text) return send(404, { message: 'Not Found' });
+      const accept = q.headers()['accept'] || '';
+      if (accept.includes('vnd.github.raw')) {
+        c.rawGets++;
+        if (c.rawFail) return rt.fulfill({ status: 502, headers, body: 'Bad Gateway' }).catch(() => {});
+        return rt.fulfill({ status: 200, headers: { ...headers, 'content-type': 'application/vnd.github.raw+json' }, body: c.text }).catch(() => {});
+      }
+      if (c.large || c.text.length > 1000000) {
+        return send(200, { sha: c.sha, size: c.text.length, encoding: 'none', content: '', download_url: 'https://raw.githubusercontent.com/a/b/main/p.json' });
+      }
+      return send(200, { sha: c.sha, size: c.text.length, encoding: 'base64', content: Buffer.from(c.text).toString('base64') });
+    }
     const b = q.postDataJSON();
     c.putting = true;
     if (c.putDelay) await new Promise(s => setTimeout(s, c.putDelay));
@@ -37,6 +49,11 @@ async function device({ cloud = null, seed = null, session = null, deaf = false 
   const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, locale: 'zh-CN', timezoneId: 'Asia/Shanghai' });
   ctx.net = !!cloud;
   await ctx.route(/api\.github\.com/, r => (ctx.net ? cloud.handle(r) : r.abort()));
+  // 模拟真实 raw.githubusercontent.com 拒绝携带自定义头的 CORS 请求
+  await ctx.route(/raw\.githubusercontent\.com/, r => {
+    errors.push('unexpected raw.githubusercontent.com request');
+    return r.abort();
+  });
   if (cloud) await ctx.addInitScript(() => { if (location.protocol === 'about:') return; if (!localStorage.xc_gh_sync_cfg) localStorage.xc_gh_sync_cfg = JSON.stringify({ token: 'FAKE', autoSync: true, repo: 'a/b', path: 'p.json' }); });
   if (seed) await ctx.addInitScript(s => { if (location.protocol === 'about:') return; if (localStorage.__s) return; localStorage.__s = 1; for (const [k, v] of Object.entries(s)) localStorage.setItem(k, JSON.stringify(v)); }, seed);
   if (session) await ctx.addInitScript(s => { if (location.protocol === 'about:') return; if (sessionStorage.__s) return; sessionStorage.__s = 1; sessionStorage.setItem('xc.run', JSON.stringify(s)); }, session);
@@ -361,6 +378,111 @@ await test('12 材料图片加载失败后可以重试', async () => {
 await test('13 统计页在 390 宽度下不横向超出', async () => {
   const p = await tab(await device(), '#/stats');
   assert.ok(await p.evaluate(() => document.documentElement.scrollWidth - innerWidth) <= 0);
+});
+
+/* ---- 14、15、16 第二轮验收回归 ---- */
+await test('14 系统时间回拨后，套卷重新开始清空旧答案不再复活', async () => {
+  const future = Date.now() + 3600e3;
+  const seed = {
+    'xc.paper': {
+      7: {
+        ans: { 0: 'A', 1: 'B' }, judged: {}, res: {}, qSec: { 0: 12, 1: 15 }, mark: { 0: true },
+        at: { 0: future, 1: future + 1000, m0: future + 500 },
+        idx: 1, t0: future - 5000, ts: future + 1000, nav: future + 1000, done: false,
+      },
+    },
+  };
+  const p = await tab(await device({ seed }), '#/paper/7');
+  await click(p, '#restart'); await click(p, '.dlg [data-v="ok"]');
+  await p.waitForSelector('.dlg [data-v="free"]'); await click(p, '.dlg [data-v="free"]');
+  await p.waitForSelector('.opt'); await wait(p, 150);
+  assert.equal(n(await ev(p, 'RUN.ans')), 0, '旧答案不能复活');
+  assert.equal(await p.locator('.opt.sel').count(), 0, '界面不应有已选选项');
+  const afterRestart = (await st(p)).paper[7];
+  assert.equal(n(afterRestart.ans), 0);
+  assert.ok(afterRestart.rs > future + 1000, 'rs 应大于旧答案时间');
+  // 重新作答第 1 题后退出再重开，旧第 2 题不复活
+  await answer(p); await click(p, '#quit'); await wait(p, 150); await reload(p);
+  assert.deepEqual(Object.entries((await st(p)).paper[7].ans).filter(([, v]) => v).map(([k]) => k), ['0']);
+  // 交卷时也应正常落盘为 done
+  await click(p, '#resume'); await p.waitForSelector('.opt'); await submit(p);
+  const s = await st(p);
+  assert.deepEqual([s.paper[7].done, s.ph.length], [true, 1]);
+});
+
+await test('15 存储写满且无法转存时，导出备份包含未交专项且导入可安全合并', async () => {
+  const ctx = await device();
+  await ctx.addInitScript(() => {
+    if (location.protocol !== 'about:' && localStorage.noidb) {
+      IDBFactory.prototype.open = () => { throw new DOMException('quota', 'QuotaExceededError'); };
+    }
+  });
+  const p = await tab(ctx); await ev(p, 'localStorage.noidb=1'); await fillUp(p, true); await reload(p);
+  await drill(p, '没交的专项', range(200, 5), 'end');
+  for (let i = 0; i < 3; i++) { await answer(p, false); if (i < 2) await next(p); }
+  await wait(p, 350);
+  assert.equal(await p.isVisible('#storeWarn'), true, '应显示存储不足警告条');
+  // 点击警告条的导出备份，捕获导出 JSON（同时兼容 Chromium/WebKit）
+  const exported = await p.evaluate(() => {
+    const orig = GhSync.exportJson.bind(GhSync);
+    let snap = null;
+    GhSync.exportJson = () => { snap = orig(); return snap; };
+    document.querySelector('#storeWarn [data-export]').click();
+    GhSync.exportJson = orig;
+    return snap;
+  });
+  assert.ok(exported && exported.runs && typeof exported.runs === 'object', '导出备份应包含 runs');
+  const expRuns = Object.values(exported.runs);
+  assert.equal(expRuns.length, 1);
+  assert.equal(expRuns[0].title, '没交的专项');
+  assert.equal(n(expRuns[0].ans), 3);
+
+  // 在一台已有另一份未交专项的新设备上导入，验证合并而非覆盖
+  const p2 = await tab(await device());
+  await drill(p2, '原有专项', range(500, 4), 'end'); await answer(p2); await click(p2, '#quit'); await wait(p2, 150);
+  await go(p2, '#/account');
+  await p2.setInputFiles('#ghImportFile', {
+    name: 'backup.json',
+    mimeType: 'application/json',
+    buffer: Buffer.from(JSON.stringify(exported)),
+  });
+  await p2.waitForFunction(() => /导入并合并成功/.test(document.querySelector('#ghMsg')?.innerText || ''), null, { timeout: 30000 });
+  await reload(p2);
+  const s2 = await st(p2);
+  assert.equal(s2.runs.length, 2, '原有未交专项与导入未交专项应合并保留');
+  const restored = s2.runs.find(x => x.title === '没交的专项');
+  assert.ok(restored && n(restored.ans) === 3);
+  // 导入不含 runs 的旧版备份时，不应清空已有未交专项
+  await go(p2, '#/account');
+  await p2.setInputFiles('#ghImportFile', {
+    name: 'old.json',
+    mimeType: 'application/json',
+    buffer: Buffer.from(JSON.stringify({ wrong: { 9: { n: 1, t: 1, loc: 0, m: '01' } }, star: {}, log: [], paper: {} })),
+  });
+  await p2.waitForFunction(() => /导入并合并成功/.test(document.querySelector('#ghMsg')?.innerText || ''), null, { timeout: 30000 });
+  assert.equal((await st(p2)).runs.length, 2, '旧版备份导入不影响已有未交专项');
+});
+
+await test('16 云端大文件（>1MB）走 api.github.com raw 头拉取，失败时安全中止不覆盖云端', async () => {
+  const p0 = await tab(await device()), log = await mkLog(p0, 9000);
+  const cloud = makeCloud({ log });
+  assert.ok(cloud.text.length > 1000000, '模拟云端文件应超过 1MB');
+  const p = await tab(await device({ cloud }));
+  await p.waitForFunction(() => Store.log().length === 9000, null, { timeout: 30000 });
+  assert.ok(cloud.rawGets >= 1, '应通过 Contents API raw Accept 头读取大文件');
+  await drill(p, '大文件续答', range(900, 2), 'each'); await answer(p, false);
+  await push(p);
+  assert.equal(cloud.puts, 1);
+  assert.equal(cloud.data().log.length, 9001);
+
+  // 拉取大文件失败时，推送必须安全中止，不能覆盖云端
+  const cloud2 = makeCloud({ log });
+  cloud2.rawFail = true;
+  const p2 = await tab(await device({ cloud: cloud2, seed: { 'xc.log': [{ id: 1, qid: 1, loc: 1, ok: true, m: '01', d: '2026-12-30', t: 1000 }] } }));
+  await push(p2);
+  assert.match(await p2.textContent('#ghMsg'), /读取远端大文件失败/);
+  assert.equal(cloud2.puts, 0, '大文件读取失败时绝不能 PUT 覆盖云端');
+  assert.equal(cloud2.data().log.length, 9000);
 });
 
 console.log(`\n${passed} 通过，${failed} 失败；页面报错 ${errors.length}${errors.length ? ' ' + errors.slice(0, 5).join(' | ') : ''}`);

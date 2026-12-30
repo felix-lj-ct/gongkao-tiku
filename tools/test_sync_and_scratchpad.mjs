@@ -481,6 +481,83 @@ async function runTests() {
     assert.equal(snapJson.includes('9001'), false);
   });
 
+  // 8. >1MB remote file: uses api.github.com Contents API with raw Accept header, never raw.githubusercontent.com; aborts safely on failure
+  await test('CloudSync: >1MB remote file fetches via api.github.com raw Accept header and aborts on failure', async () => {
+    const remoteData = {
+      schemaVersion: 2,
+      wrong: { '401': { id: 401, loc: 30, t: 4000, n: 1 } },
+      star: {},
+      log: [{ id: 401, qid: 401, loc: 30, ok: false, m: '04', d: '2026-12-30', t: 4000 }],
+      paper: {},
+    };
+    const h = createHarness({
+      localStorage: {
+        xc_gh_sync_cfg: JSON.stringify({
+          repo: 'owner/repo', path: 'records/progress.json', token: 'ghp_big', autoSync: true,
+        }),
+      },
+      fetch: async (url, opts) => {
+        if (String(url).includes('raw.githubusercontent.com')) {
+          throw new Error('Must NOT fetch raw.githubusercontent.com with custom headers');
+        }
+        const accept = opts && opts.headers && opts.headers.Accept;
+        if (accept === 'application/vnd.github.raw+json') {
+          assert.equal(opts.headers.Authorization, 'Bearer ghp_big');
+          assert.equal(opts.headers['X-GitHub-Api-Version'], '2022-11-28');
+          return { ok: true, status: 200, text: async () => JSON.stringify(remoteData) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            sha: 'sha-big-1',
+            size: 1500000,
+            encoding: 'none',
+            content: '',
+            download_url: 'https://raw.githubusercontent.com/owner/repo/main/records/progress.json',
+          }),
+        };
+      },
+    });
+    const res = await h.api.GhSync.pullSync();
+    assert.equal(res.ok, true);
+    assert.equal(h.api.Store.log().length, 1);
+    assert.equal(h.fetchCalls.length, 2);
+    assert.ok(h.fetchCalls.every(c => c.url.startsWith('https://api.github.com/repos/owner/repo/contents/')));
+    assert.equal(h.fetchCalls[1].opts.headers.Accept, 'application/vnd.github.raw+json');
+
+    // Failure on raw fetch must abort pushSync without PUT
+    const hFail = createHarness({
+      localStorage: {
+        xc_gh_sync_cfg: JSON.stringify({
+          repo: 'owner/repo', path: 'records/progress.json', token: 'ghp_big', autoSync: true,
+        }),
+        'xc.log': JSON.stringify([{ id: 1, qid: 1, loc: 1, ok: true, m: '01', d: '2026-12-30', t: 1000 }]),
+      },
+      fetch: async (url, opts) => {
+        if (opts && opts.method === 'PUT') throw new Error('Must NOT PUT when raw fetch fails');
+        if (opts && opts.headers && opts.headers.Accept === 'application/vnd.github.raw+json') {
+          return { ok: false, status: 502, text: async () => 'Bad Gateway' };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            sha: 'sha-big-1',
+            size: 1500000,
+            encoding: 'none',
+            content: '',
+            download_url: 'https://raw.githubusercontent.com/owner/repo/main/records/progress.json',
+          }),
+        };
+      },
+    });
+    const failRes = await hFail.api.GhSync.pushSync();
+    assert.equal(failRes.ok, false);
+    assert.match(failRes.message, /读取远端大文件失败/);
+    assert.equal(hFail.fetchCalls.filter(c => c.opts && c.opts.method === 'PUT').length, 0);
+  });
+
   console.log(`\nALL ${passed} TESTS PASSED`);
 }
 
