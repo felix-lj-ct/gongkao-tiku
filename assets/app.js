@@ -3521,6 +3521,8 @@ route(/^\/run$/, async v => {
     box.classList.remove('loading');
     if (!q) {
       shown = -1;
+      matKey = ''; matPane.innerHTML = ''; main.classList.remove('has-mat');   // 别留着上一题的材料
+      Scratchpad.unmountHost();
       box.innerHTML = `<div class="empty"><p>第 ${no(i)} 题加载失败，请检查网络</p><button class="btn primary" id="retry">重试</button></div>`;
       $('#retry').onclick = () => draw();
       return;

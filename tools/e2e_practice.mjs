@@ -50,6 +50,8 @@ const at = (p, n) => p.waitForFunction(n => window.eval('RUN') && window.eval('R
 const run = (p, expr) => p.evaluate(e => window.eval(e), expr);
 const single = p => p.evaluate(async () => { const a = await getQs([...Array(600).keys()]); return a.map((q, i) => [q, i]).filter(([q]) => q.a.length === 1).map(x => x[1]).slice(0, 8); });
 
+const matLocs = (p, n = 5) => run(p, `(async()=>{const P=(await D.papers()).papers;let best=null;for(const x of P.slice(0,12)){if(!x.m['06'])continue;const st=x.m['06'][0];const qs=await getQs([...Array(${n}).keys()].map(i=>st+i));const len=(await getMat(qs[0])).length;if(qs.every(q=>q.g===qs[0].g)&&(!best||len>best[1]))best=[st,len]}return [...Array(${n}).keys()].map(i=>best[0]+i)})()`);
+
 let passed = 0, failed = 0;
 async function test(name, fn) {
   if (only && !name.includes(only)) return;
@@ -101,12 +103,13 @@ await test('B2 旧版已写错位置的错题，会按题号自动改正', async
 
 await test('B3 加载失败有提示，网络恢复后可重试', async () => {
   const p = await open();
-  const [a] = await single(p);
+  const [a] = await matLocs(p, 1);
   await p.route(/data\/qs\/50\.json/, r => r.abort());
   await start(p, [a, 30000]);
   await click(p, '#next');
   await p.waitForSelector('#retry');
   assert.match(await p.textContent('#qbox'), /加载失败/);
+  assert.equal(await p.isVisible('#rmat'), false, '失败时不能留着上一题的材料');
   await p.unroute(/data\/qs\/50\.json/);
   await click(p, '#retry');
   await p.waitForSelector('.opt');
@@ -181,7 +184,6 @@ await test('B12 三万条作答记录不丢，重开后仍完整', async () => {
 
 /* ---- 做题页骨架 ---- */
 const rect = (p, s) => p.evaluate(x => { const r = document.querySelector(x).getBoundingClientRect(); return { l: r.left, t: r.top, r: r.right, b: r.bottom, w: r.width, h: r.height }; }, s);
-const matLocs = (p, n = 5) => run(p, `(async()=>{const P=(await D.papers()).papers;let best=null;for(const x of P.slice(0,12)){if(!x.m['06'])continue;const st=x.m['06'][0];const qs=await getQs([...Array(${n}).keys()].map(i=>st+i));const len=(await getMat(qs[0])).length;if(qs.every(q=>q.g===qs[0].g)&&(!best||len>best[1]))best=[st,len]}return [...Array(${n}).keys()].map(i=>best[0]+i)})()`);
 async function swipe(p, x1, y1, x2, y2, { steps = 6, type } = {}) {
   const c = await p.context().newCDPSession(p);
   const send = (t, pts) => c.send('Input.dispatchTouchEvent', { type: t, touchPoints: pts });
