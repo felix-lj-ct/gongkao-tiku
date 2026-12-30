@@ -1398,8 +1398,9 @@ function startRun(kind, title, locs, opt = {}) {
     batchRecorded: false,
     done: false,
   };
-  saveRun(); location.hash = '#/run';
+  saveRun(); openRun();
 }
+function openRun() { if (location.hash === '#/run') nav(); else location.hash = '#/run'; }
 
 /* ---------------- iPad 页面直接画布 + 白纸草稿 ---------------- */
 const Scratchpad = {
@@ -1416,6 +1417,8 @@ const Scratchpad = {
 
   // 工具状态（跨题保持）
   expanded: false,
+  opened: false,
+  penAt: 0,
   paperMode: 'transparent', // 'transparent' | 'translucent' | 'white'
   inputMode: 'pen',         // 'pen' (仅 Pencil 直写) | 'all' (手+笔/鼠标)
   drawActive: true,         // inputMode === 'all' 时生效：true=书写, false=点选
@@ -1459,6 +1462,24 @@ const Scratchpad = {
 
   layerList() { return Object.values(this.layers); },
 
+  // 正在写、刚写完，或处于手指书写状态：这时的横向滑动不能当成切题
+  busyWriting() {
+    return this.activePointerId != null || Date.now() - this.penAt < 800
+      || (this.inputMode === 'all' && this.drawActive && !this.hidden);
+  },
+
+  // 底栏「草稿」按钮：展开/收起工具条。收起后手指恢复点选和滚动
+  toggle(on = !this.expanded) {
+    this.expanded = on;
+    if (on && !this.opened) {
+      this.opened = true;
+      if (window.innerWidth <= 600) this.inputMode = 'all';   // 手机上没有 Pencil，直接用手写
+    }
+    if (this.inputMode === 'all') this.drawActive = on;
+    this.applyLayerState();
+    this.renderBar();
+  },
+
   mount(host, qid) {
     if (!host || qid == null) return;
     this.dropLayer('q');
@@ -1490,7 +1511,7 @@ const Scratchpad = {
     host.appendChild(bg);
     host.appendChild(canvas);
     const L = { name, host, key, bg, canvas, ctx: canvas.getContext('2d'), dpr: 1, ro: null };
-    L.down = e => this.onPointerDown(e, L);
+    L.down = e => { if (e.pointerType === 'pen') this.penAt = Date.now(); this.onPointerDown(e, L); };
     L.stylus = e => {
       if (this.hidden) return;
       const touches = e.touches || e.changedTouches;
@@ -1520,7 +1541,7 @@ const Scratchpad = {
       this._bound = {
         winMove: e => this.onPointerMove(e),
         winUp: e => this.onPointerUp(e),
-        winResize: () => this.syncCanvasSize(),
+        winResize: () => { this.syncCanvasSize(); this.keepBarInView(); },
       };
       window.addEventListener('pointermove', this._bound.winMove, { passive: false });
       window.addEventListener('pointerup', this._bound.winUp);
@@ -1571,11 +1592,12 @@ const Scratchpad = {
   applyLayerState() {
     const allDrawing = !this.hidden && this.inputMode === 'all' && this.drawActive;
     for (const L of this.layerList()) {
-      L.bg.dataset.paper = this.paperMode;
+      const paper = L.name === 'mat' ? 'transparent' : this.paperMode;   // 白纸只盖题目，材料始终看得见
+      L.bg.dataset.paper = paper;
       L.bg.classList.toggle('sp-hidden', this.hidden);
       L.canvas.classList.toggle('sp-hidden', this.hidden);
-      L.host.classList.toggle('sp-paper-translucent', !this.hidden && this.paperMode === 'translucent');
-      L.host.classList.toggle('sp-paper-white', !this.hidden && this.paperMode === 'white');
+      L.host.classList.toggle('sp-paper-translucent', !this.hidden && paper === 'translucent');
+      L.host.classList.toggle('sp-paper-white', !this.hidden && paper === 'white');
       L.canvas.classList.toggle('sp-active', allDrawing);
       L.canvas.classList.toggle('sp-eraser', allDrawing && this.tool === 'eraser');
     }
@@ -1746,6 +1768,7 @@ const Scratchpad = {
     const pid = e.pointerId != null ? e.pointerId : 1;
     if (pid !== this.activePointerId) return;
     this.activePointerId = null;
+    if (e.pointerType === 'pen') this.penAt = Date.now();
     const L = this.curLayer;
     this.curLayer = null;
     if (!L) return;
@@ -1967,6 +1990,14 @@ const Scratchpad = {
     });
   },
 
+  keepBarInView() {
+    if (!this.barEl || !this.barPos) return;
+    const left = Math.max(8, Math.min(this.barPos.left, window.innerWidth - this.barEl.offsetWidth - 8));
+    const top = Math.max(8, Math.min(this.barPos.top, window.innerHeight - this.barEl.offsetHeight - 8));
+    this.barEl.style.left = left + 'px';
+    this.barEl.style.top = top + 'px';
+  },
+
   renderBar() {
     if (!this.barEl) return;
     const recs = this.layerList().map(L => this.getRecord(L.key));
@@ -1974,15 +2005,12 @@ const Scratchpad = {
     const canUndo = recs.some(x => x.history.length > 0);
     const hasActiveState = hasStrokes || this.paperMode !== 'transparent' || (this.inputMode === 'all' && this.drawActive);
 
-    if (!this.expanded) {
-      const modeLbl = this.paperMode === 'white' ? '白纸' : (this.paperMode === 'translucent' ? '半透' : '草稿纸');
-      this.barEl.innerHTML = `<button type="button" class="sp-fab ${hasActiveState ? 'has-state' : ''}" id="spOpen" title="展开草稿工具条">✎ ${modeLbl}<span class="sp-dot"></span></button>`;
-      const openBtn = $('#spOpen', this.barEl);
-      if (openBtn) {
-        openBtn.onclick = () => { this.expanded = true; this.renderBar(); };
-      }
-      return;
+    const pad = $('#pad');
+    if (pad) {
+      pad.classList.toggle('has-state', hasActiveState);
+      pad.setAttribute('aria-pressed', this.expanded);
     }
+    if (!this.expanded) { this.barEl.innerHTML = ''; return; }
 
     this.barEl.innerHTML = `<div class="sp-pill">
       <span class="sp-handle" id="spDrag" title="拖动位置">⋮⋮</span>
@@ -2047,10 +2075,8 @@ const Scratchpad = {
       this.applyLayerState();
       this.renderBar();
     };
-    $('#spClose', this.barEl).onclick = () => {
-      this.expanded = false;
-      this.renderBar();
-    };
+    $('#spClose', this.barEl).onclick = () => this.toggle(false);
+    this.keepBarInView();
   },
 };
 
@@ -2071,7 +2097,9 @@ async function render(fn, m, query) {
   if (TIMER) { clearInterval(TIMER); TIMER = null; }
   document.onkeydown = null;
   const path = (location.hash.slice(1) || '/home').split('?')[0];
-  if (path !== '/run') Scratchpad.unmount();
+  closeLayers();
+  Scratchpad.unmount();
+  document.body.classList.toggle('run-mode', path === '/run');
   // 登录门禁：线上版必须登录才能做题；本地离线版（无账号服务）不拦
   if (Auth.server === true && !Auth.user && path !== '/account') {
     Auth.redirect = location.hash;
@@ -2332,7 +2360,7 @@ route(/^\/paper\/(\d+)$/, async (v, m) => {
     const locs = allLocs();
     if (prog) {
       const now = Date.now();
-      RUN = { kind: 'paper', mode: 'paper', title: p.t, locs, idx: prog.idx || 0, ans: prog.ans || {}, judged: prog.judged || {}, res: prog.res || {}, qSec: prog.qSec ? { ...prog.qSec } : {}, qShownAt: now, t0: prog.t0 || now, paper: idx, filter: null, batchRecorded: false, done: !!prog.done };
+      RUN = { kind: 'paper', mode: 'paper', title: p.t, locs, idx: prog.idx || 0, ans: prog.ans || {}, judged: prog.judged || {}, res: prog.res || {}, qSec: prog.qSec ? { ...prog.qSec } : {}, mark: prog.mark || {}, qShownAt: now, t0: prog.t0 || now, paper: idx, filter: null, batchRecorded: false, done: !!prog.done };
       saveRun(); location.hash = '#/run';
     } else startRun('paper', p.t, locs, { paper: idx, mode: 'paper' });
   };
@@ -3109,15 +3137,82 @@ route(/^\/stats$/, async v => {
   };
 });
 
+/* ---------------- 弹层 ---------------- */
+let _layerSeq = 0;
+function openLayer(cls, html, onClose) {
+  const el = document.createElement('div');
+  el.className = 'layer ' + cls;
+  el.id = 'layer' + (++_layerSeq);
+  el.innerHTML = `<div class="layer-box" role="dialog" aria-modal="true" tabindex="-1">${html}</div>`;
+  const back = document.activeElement;
+  el.close = val => {
+    if (!el.isConnected) return;
+    el.remove();
+    if (back && back.isConnected && back.focus) back.focus({ preventScroll: true });
+    if (onClose) onClose(val);
+  };
+  el.addEventListener('click', e => { if (e.target === el) el.close(); });
+  el.addEventListener('keydown', e => {
+    e.stopPropagation();
+    if (e.key === 'Escape') { el.close(); return; }
+    if (e.key !== 'Tab') return;
+    const f = $$('button:not(:disabled)', el), i = f.indexOf(document.activeElement);
+    if (!f.length) return;
+    if (e.shiftKey ? i <= 0 : i === f.length - 1) { e.preventDefault(); f[e.shiftKey ? f.length - 1 : 0].focus(); }
+  });
+  document.body.appendChild(el);
+  $('.layer-box', el).focus({ preventScroll: true });
+  return el;
+}
+const closeLayers = () => $$('.layer').forEach(el => el.close());
+// 页内确认框：返回所点按钮的值，点空白处或按 Esc 返回 undefined
+function ask(title, body, btns) {
+  return new Promise(res => {
+    const el = openLayer('dlg', `<h4>${esc(title)}</h4>${body ? `<p>${esc(body)}</p>` : ''}
+      <div class="dlg-btns">${btns.map(([v, t, c]) => `<button class="btn ${c || ''}" data-v="${v}">${esc(t)}</button>`).join('')}</div>`, res);
+    $$('.dlg-btns button', el).forEach(b => b.onclick = () => el.close(b.dataset.v));
+    $('.dlg-btns .primary, .dlg-btns .danger', el)?.focus({ preventScroll: true });
+  });
+}
+
 /* ---------------- 做题 ---------------- */
+// 题目位置 -> 模块。各卷的模块区间就在 papers.json 里，不用为了分组去下载全部题目
+let _spans = null;
+async function modsOf(locs) {
+  if (!_spans) {
+    const { papers } = await D.papers();
+    _spans = papers.flatMap(p => Object.entries(p.m).map(([c, [st, n]]) => [st, st + n, c])).sort((a, b) => a[0] - b[0]);
+  }
+  return locs.map(l => {
+    let lo = 0, hi = _spans.length - 1;
+    while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (_spans[mid][0] <= l) lo = mid; else hi = mid - 1; }
+    const s = _spans[lo];
+    return s && l >= s[0] && l < s[1] ? s[2] : '';
+  });
+}
+const uiPref = () => LS.get('ui', {}) || {};
+const wideRow = () => window.matchMedia('(orientation: landscape) and (min-width: 700px)').matches;
+// 宽表格图在窄屏上不再压缩到看不清，改为在自己的框里横向滚动
+function wrapWide(root) {
+  $$('img', root).forEach(im => {
+    const w = parseInt(im.getAttribute('width'), 10) || 0;
+    if (w < 480 || im.closest('.opt, .xs')) return;
+    const box = document.createElement('span');
+    box.className = 'xs';
+    im.replaceWith(box);
+    box.appendChild(im);
+    im.style.minWidth = Math.round(w * 0.72) + 'px';
+  });
+}
+
 route(/^\/run$/, async v => {
   if (!RUN) loadRun();
   if (!RUN || !RUN.locs.length) { location.hash = '#/home'; return; }
   const total = RUN.locs.length;
   const isPaper = RUN.kind === 'paper';
   const runMode = RUN.mode || (isPaper ? 'paper' : 'drill');
-  if (!RUN.res) RUN.res = {};
-  if (!RUN.qSec) RUN.qSec = {};
+  const instant = !isPaper;   // 整卷模式交卷前不判分
+  for (const k of ['ans', 'judged', 'res', 'qSec', 'mark']) if (!RUN[k]) RUN[k] = {};
   if (!RUN.qShownAt) RUN.qShownAt = Date.now();
 
   function flushQTime(idx) {
@@ -3129,28 +3224,28 @@ route(/^\/run$/, async v => {
   }
 
   v.innerHTML = `
-  <div class="pbar">
-    <button class="btn ghost sm" id="quit">← 退出</button>
-    <div class="ttl">${esc(RUN.title)}</div>
-    <div class="prog"><i id="pbar" style="width:0%"></i></div>
-    <div class="meta" id="pos">1/${total}</div>
-    <div class="timer" id="timer">0:00</div>
-    ${isPaper ? '<button class="btn primary sm" id="submit">交卷</button>' : ''}
-  </div>
-  <div class="pwrap">
-    <div id="qbox"></div>
-    <aside class="sheet">
-      <h5><span>答题卡</span><span id="sheetstat"></span></h5>
-      <div class="nums" id="nums"></div>
-      <div class="legend">
-        <span><i style="background:#f4f6fa"></i>未做</span>
-        <span><i style="background:#e8edf9"></i>已选</span>
-        <span><i style="background:#dcf3e4"></i>对</span>
-        <span><i style="background:#fbdcdc"></i>错</span>
-      </div>
-      <div class="stat"><span id="s1">答对 0</span><span id="s2">答错 0</span></div>
-    </aside>
+  <div class="run">
+    <header class="rtop">
+      <button class="rbtn" id="quit" aria-label="退出练习">← 退出</button>
+      <div class="rtitle"><b>${esc(RUN.title)}</b><span id="pos">1/${total}</span></div>
+      <span class="timer" id="timer">0:00</span>
+      <button class="rbtn" id="star">☆ 收藏</button>
+    </header>
+    <div class="rprog"><i id="pbar"></i></div>
+    <div class="rmain" id="rmain">
+      <section class="rmat" id="rmat" aria-label="材料" tabindex="-1"></section>
+      <div class="rsplit" id="rsplit" role="separator" tabindex="0" aria-label="拖动调整材料和题目的大小"><i></i></div>
+      <section class="rq" id="rq" aria-label="题目" tabindex="-1"><div id="qbox"></div></section>
+    </div>
+    <footer class="rfoot">
+      <button id="prev"><i>‹</i>上一题</button>
+      <button id="mark" aria-pressed="false"><i>⚑</i><span>存疑</span></button>
+      <button id="card"><i>▦</i><span id="cardn">答题卡</span></button>
+      <button id="pad" aria-pressed="false"><i>✎</i>草稿</button>
+      <button id="next"><i>›</i><span id="nextt">下一题</span></button>
+    </footer>
   </div>`;
+  const pane = $('#rq'), matPane = $('#rmat'), main = $('#rmain'), box = $('#qbox');
 
   const tick = () => { const t = $('#timer'); if (t) t.textContent = hhmmss(Date.now() - RUN.t0); };
   tick(); TIMER = setInterval(tick, 1000);
@@ -3160,47 +3255,61 @@ route(/^\/run$/, async v => {
     if (isPaper && !RUN.done) savePaperProgress();
     RUN = null; sessionStorage.removeItem('xc.run'); location.hash = back;
   };
-  if (isPaper) $('#submit').onclick = () => {
+  async function submit() {
     const un = RUN.locs.filter((_, i) => !RUN.ans[i]).length;
-    if (un && !confirm(`还有 ${un} 题未作答，确定交卷？`)) return;
-    judgeAll(); savePaperProgress(); draw();
-  };
+    const r = await ask(un ? `还有 ${un} 题没做，确定交卷？` : '确定交卷？', un ? '没做的题不计入错题本，交卷后可在解析里查看。' : '',
+      [['', '继续做题'], ['ok', '交卷', 'primary']]);
+    if (r !== 'ok' || !RUN) return;
+    judgeAll();
+  }
 
-  let curQ = null, drawSeq = 0;
+  /* ---- 画题 ---- */
+  let cur = null;          // 屏幕上这道题 { i, q }；新题到位前为 null，旧题不能再作答
+  let shown = -1, drawSeq = 0, matKey = '';
   async function draw() {
-    const seq = ++drawSeq, run = RUN, i = run.idx, loc = run.locs[i];
-    let q;
-    curQ = null;                      // 新题到位前，旧题不能再作答
-    $('#qbox').classList.add('loading');
-    try { q = await getQ(loc); await getMat(q); }
-    catch (e) {
-      if (seq !== drawSeq || RUN !== run) return;
-      $('#qbox').innerHTML = `<div class="empty"><p>第 ${i + 1} 题加载失败，请检查网络</p><button class="btn primary" id="retry">重试</button></div>`;
-      $('#qbox').classList.remove('loading');
+    const seq = ++drawSeq, run = RUN, i = run.idx, turned = shown !== i;
+    cur = null;
+    drawBars();
+    if (turned) box.classList.add('loading');
+    const wait = turned ? setTimeout(() => { if (seq === drawSeq) box.innerHTML = '<div class="qcard skel"><i></i><i></i><i></i><i></i></div>'; }, 150) : 0;
+    let q, mat;
+    try { q = await getQ(run.locs[i]); mat = (await getMat(q)).trim(); }
+    catch (e) { q = null; }
+    clearTimeout(wait);
+    if (seq !== drawSeq || RUN !== run || !box.isConnected) return;
+    box.classList.remove('loading');
+    if (!q) {
+      shown = -1;
+      box.innerHTML = `<div class="empty"><p>第 ${i + 1} 题加载失败，请检查网络</p><button class="btn primary" id="retry">重试</button></div>`;
       $('#retry').onclick = () => draw();
-      drawSheet();
       return;
     }
-    if (seq !== drawSeq || RUN !== run) return;
-    $('#qbox').classList.remove('loading');
-    curQ = q;
-    const sel = RUN.ans[i] || '';
-    const judged = !!RUN.judged[i];
-    const multi = q.a.length > 1;
-    const mat = (await getMat(q)).trim();
-    const box = $('#qbox');
+    paint(i, q, mat);
+    if (turned) pane.scrollTop = 0;
+    shown = i;
+    if (turned) getQs(run.locs.slice(i + 1, i + 4)).catch(() => {});   // 预取后面几题
+  }
 
+  function paint(i, q, mat) {
+    cur = { i, q };
+    const sel = RUN.ans[i] || '', judged = !!RUN.judged[i], multi = q.a.length > 1;
+    const key = mat ? [q.p, q.m, q.g].join('|') : '';
+    if (key !== matKey) {            // 同一份材料原样保留，阅读位置和笔迹都不动
+      matKey = key;
+      matPane.innerHTML = mat ? `<div class="matbox"><div class="mbody" data-sp="mat">${mat}</div></div>` : '';
+      wrapWide(matPane);
+      main.classList.toggle('has-mat', !!mat);
+      matPane.scrollTop = 0;
+      Scratchpad.mountMat($('.matbox', matPane), 'mat:' + key);
+    }
     box.innerHTML = `<div class="qcard">
       <div class="qhead">
-        <span class="no">第 ${i + 1} / ${total} 题</span>
+        <span class="no">第 ${i + 1} 题</span>
         <span class="tag blue">${MNAME[q.m]}</span>
         <span class="tag">${esc(q.t)}</span>
         ${q.k && q.k !== q.t ? `<span class="tag">${esc(q.k)}</span>` : ''}
         ${multi ? '<span class="tag">多选</span>' : ''}
-        <span class="spacer"></span>
-        <button class="btn sm ghost" id="star">${Store.star()[q.id] ? '★ 已收藏' : '☆ 收藏'}</button>
       </div>
-      ${mat ? `<details class="mat" ${q.m === '06' ? 'open' : ''}><summary>材料（点击展开／收起）</summary><div class="mbody" data-sp="mat">${mat}</div></details>` : ''}
       <div class="stem" data-sp="stem">${q.s.replace(/\n/g, '<br>')}</div>
       <div class="opts" id="opts">
         ${q.o.map((o, k) => {
@@ -3216,25 +3325,21 @@ route(/^\/run$/, async v => {
           return `<button class="${cls}" data-l="${L}" data-sp="opt-${L}"><span class="k">${L}</span><span class="v">${plain ? '<i class="muted">（见图）</i>' : o}</span>${mark ? `<span class="mark">${mark}</span>` : ''}</button>`;
         }).join('')}
       </div>
-      ${multi && !judged ? `<div class="row" style="margin-top:14px"><button class="btn primary" id="ok">确认答案（${sel || '未选'}）</button><span class="muted" style="font-size:12px">多选题：选完点确认</span></div>` : ''}
+      ${multi && !judged ? `<div class="row" style="margin-top:14px"><button class="btn primary" id="ok"></button><span class="muted" style="font-size:12px">多选题：选完点确认</span></div>` : ''}
       ${judged ? expHtml(q, sel) : ''}
-      <div class="acts">
-        <button class="btn" id="prev" ${i === 0 ? 'disabled' : ''}>← 上一题</button>
-        <button class="btn" id="next" ${i === total - 1 ? 'disabled' : ''}>下一题 →</button>
-        <div class="kbd">快捷键 A–H 选择 · ← → 翻页 · 空格下一题</div>
-      </div>
+      <div class="kbd">快捷键：A–H 选择 · ← → 翻页 · 空格下一题</div>
     </div>`;
-    drawSheet();
+    wrapWide(box);
+    const syncOk = () => { const b = $('#ok'); if (b) { const s = RUN.ans[i] || ''; b.textContent = s ? `确认答案（${s}）` : '确认答案'; b.disabled = !s; } };
+    syncOk();
+    drawBars();
 
-    $$('.opt', box).forEach(b => b.onclick = () => choose(b.dataset.l, multi));
+    $$('.opt', box).forEach(b => b.onclick = () => choose(i, q, b.dataset.l));
     const okb = $('#ok'); if (okb) okb.onclick = () => { if (instant) judge(i, q); else go(i + 1); };
-    $('#prev').onclick = () => go(i - 1);
-    $('#next').onclick = () => go(i + 1);
-    $('#star').onclick = () => { const on = Store.toggleStar(q, loc); toast(on ? '已收藏' : '已取消收藏'); syncNav(); draw(); };
     $$('.rchip', box).forEach(b => b.onclick = () => {
       const qid = b.dataset.qid;
-      const cur = (Store.wrong()[qid] || {}).reason || '';
-      const next = cur === b.dataset.reason ? '' : b.dataset.reason;
+      const old = (Store.wrong()[qid] || {}).reason || '';
+      const next = old === b.dataset.reason ? '' : b.dataset.reason;
       Store.setWrongReason(qid, next);
       $$('.rchip', box).forEach(el => el.classList.toggle('on', el.dataset.reason === next));
       toast(next ? `已标记错因：${next}` : '已取消错因标签');
@@ -3244,20 +3349,15 @@ route(/^\/run$/, async v => {
       const saveNote = () => {
         const qid = rnote.dataset.qid;
         const val = rnote.value.trim();
-        const cur = (Store.wrong()[qid] || {}).note || '';
-        if (val === cur) return;
-        Store.setWrongReason(qid, (Store.wrong()[qid] || {}).reason || '', val);
+        const rec = Store.wrong()[qid] || {};
+        if (val === (rec.note || '')) return;
+        Store.setWrongReason(qid, rec.reason || '', val);
         toast(val ? '错题备注已保存' : '已清空错题备注');
       };
       rnote.onblur = saveNote;
       rnote.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); rnote.blur(); } };
     }
-    const qcard = $('.qcard', box);
-    if (qcard) {
-      Scratchpad.mount(qcard, q.id);
-      const matEl = $('.mat', qcard);
-      if (matEl) matEl.addEventListener('toggle', () => Scratchpad.syncCanvasSize());
-    }
+    Scratchpad.mount($('.qcard', box), q.id);
   }
 
   const expHtml = (q, sel) => {
@@ -3277,23 +3377,32 @@ route(/^\/run$/, async v => {
       <div class="body" data-sp="exp">${q.e ? q.e.replace(/\n/g, '<br>') : '<i class="muted">（本题无解析）</i>'}</div>
     </div>`;
   };
+  // 判分后把解析标题带进视野，题目本身不跳走
+  function revealExp() {
+    const eh = $('.exp .eh', box);
+    if (!eh) return;
+    const p = pane.getBoundingClientRect();
+    const over = eh.getBoundingClientRect().bottom - p.bottom + Math.min(150, p.height * 0.35);
+    if (over > 0) pane.scrollTop += over;
+  }
 
-  const instant = RUN.kind !== 'paper';   // 整卷模式交卷前不判分
-
-  function choose(L, multi) {
-    const i = RUN.idx;
-    if (!curQ || RUN.judged[i]) return;
+  /* ---- 作答 ---- */
+  // i、q 是选项所在的那道题，不读当前题号，避免切题瞬间记错
+  function choose(i, q, L) {
+    if (!cur || cur.i !== i || RUN.judged[i]) return;
+    const multi = q.a.length > 1;
     if (multi) {
-      const cur = new Set((RUN.ans[i] || '').split('').filter(Boolean));
-      cur.has(L) ? cur.delete(L) : cur.add(L);
-      RUN.ans[i] = [...cur].sort().join('');
-      saveRun(); draw();
-    } else {
-      const q = curQ;
-      RUN.ans[i] = L; saveRun(); draw();
-      if (instant) judge(i, q);
-      else if (isPaper) savePaperProgress();
-    }
+      const set = new Set((RUN.ans[i] || '').split('').filter(Boolean));
+      set.has(L) ? set.delete(L) : set.add(L);
+      RUN.ans[i] = [...set].sort().join('');
+    } else RUN.ans[i] = L;
+    saveRun();
+    if (!multi && instant) { judge(i, q); return; }
+    $$('.opt', box).forEach(b => b.classList.toggle('sel', RUN.ans[i].includes(b.dataset.l)));
+    const okb = $('#ok');
+    if (okb) { okb.textContent = RUN.ans[i] ? `确认答案（${RUN.ans[i]}）` : '确认答案'; okb.disabled = !RUN.ans[i]; }
+    drawBars();
+    if (isPaper) savePaperProgress();
   }
 
   function judge(i, q) {
@@ -3307,7 +3416,7 @@ route(/^\/run$/, async v => {
     Store.addLog(buildLogEntry(q, RUN.locs[i], sel, ok, sec, runMode, RUN.paper, Date.now()));
     const removed = Store.markWrong(q, RUN.locs[i], ok);
     if (ok && removed) toast('答对了，已移出错题本');
-    saveRun(); syncNav(); draw();
+    saveRun(); syncNav(); draw().then(revealExp);
     const allJudged = RUN.locs.every((_, idx) => !!RUN.judged[idx]);
     if (allJudged && !RUN.batchRecorded) {
       RUN.batchRecorded = true;
@@ -3395,32 +3504,79 @@ route(/^\/run$/, async v => {
   function savePaperProgress() {
     if (RUN.paper == null) return;
     const p = Store.paperP();
-    p[RUN.paper] = { ans: RUN.ans, judged: RUN.judged, res: RUN.res, qSec: RUN.qSec || {}, t0: RUN.t0 || Date.now(), idx: RUN.idx, done: RUN.done, ts: Date.now() };
+    p[RUN.paper] = { ans: RUN.ans, judged: RUN.judged, res: RUN.res, qSec: RUN.qSec || {}, mark: RUN.mark || {}, t0: RUN.t0 || Date.now(), idx: RUN.idx, done: RUN.done, ts: Date.now() };
     LS.set('paper', p);
     Sync.touch();
   }
 
-  function drawSheet() {
-    const answered = RUN.locs.filter((_, i) => RUN.ans[i]).length;
-    $('#pos').textContent = `${RUN.idx + 1}/${total}`;
+  /* ---- 顶栏、底栏、答题卡 ---- */
+  function drawBars() {
+    const i = RUN.idx, answered = RUN.locs.filter((_, k) => RUN.ans[k]).length;
+    $('#pos').textContent = `${i + 1}/${total}`;
     $('#pbar').style.width = (answered / total * 100).toFixed(1) + '%';
-    let right = 0, bad = 0;
-    const showNums = total <= 400;
-    $('#nums').innerHTML = showNums ? RUN.locs.map((l, i) => {
-      let cls = '';
-      if (RUN.res[i] === 1) { cls = 'ok'; right++; }
-      else if (RUN.res[i] === 0) { cls = 'no'; bad++; }
-      else if (RUN.ans[i]) cls = 'done';
-      return `<button class="${cls} ${i === RUN.idx ? 'cur' : ''}" data-i="${i}">${i + 1}</button>`;
-    }).join('') : `<div class="muted" style="grid-column:1/-1;font-size:12px;line-height:1.7">本次共 ${total} 题，题量较大，答题卡省略。用「上一题／下一题」逐题推进。</div>`;
-    $('#sheetstat').textContent = `${answered}/${total}`;
-    $('#s1').textContent = '答对 ' + right;
-    $('#s2').textContent = '答错 ' + bad;
-    $$('#nums button').forEach(b => b.onclick = () => go(+b.dataset.i));
+    $('#cardn').textContent = `答题卡 ${answered}/${total}`;
+    $('#prev').disabled = i === 0;
+    const last = i === total - 1, canSubmit = isPaper && !RUN.done;
+    $('#next').disabled = last && !canSubmit;
+    $('#next').classList.toggle('strong', last && canSubmit);
+    $('#nextt').textContent = last && canSubmit ? '交卷' : '下一题';
+    $('#mark').setAttribute('aria-pressed', !!RUN.mark[i]);
+    $('#mark span').textContent = RUN.mark[i] ? '已存疑' : '存疑';
+    const on = !!(cur && Store.star()[cur.q.id]);
+    $('#star').textContent = on ? '★ 已收藏' : '☆ 收藏';
+    $('#star').classList.toggle('on', on);
+    $('#star').disabled = !cur;
+  }
+
+  async function openSheet(filter = 'all') {
+    const mods = await modsOf(RUN.locs).catch(() => RUN.locs.map(() => ''));
+    if (!RUN || !box.isConnected) return;
+    const isBad = i => RUN.res[i] === 0;
+    const F = { all: ['全部', () => true], un: ['未答', i => !RUN.ans[i]], mark: ['存疑', i => !!RUN.mark[i]] };
+    if (Object.values(RUN.res).includes(0)) F.bad = ['答错', isBad];
+    const el = openLayer('sheet', '');
+    const body = $('.layer-box', el);
+    body.setAttribute('aria-label', '答题卡');
+    const render = () => {
+      const idx = RUN.locs.map((_, i) => i), pass = idx.filter(F[filter][1]);
+      const groups = [];
+      for (const i of idx) {      // 保持做题顺序，模块变了就另起一组
+        const g = groups.find(x => x.m === mods[i]);
+        g ? g.all.push(i) : groups.push({ m: mods[i], all: [i] });
+      }
+      body.innerHTML = `
+        <div class="sh-head"><b>答题卡</b><span>已答 ${idx.filter(i => RUN.ans[i]).length}/${total}</span><button class="rbtn" data-x aria-label="关闭答题卡">✕</button></div>
+        <div class="chips sh-f">${Object.entries(F).map(([k, [t, fn]]) => `<button class="chip ${k === filter ? 'on' : ''}" data-f="${k}">${t}<span class="c">${idx.filter(fn).length}</span></button>`).join('')}</div>
+        <div class="sh-body">
+          ${pass.length ? groups.map(g => {
+            const show = g.all.filter(F[filter][1]);
+            return show.length ? `<h5>${esc(MNAME[g.m] || '题目')}<span>已答 ${g.all.filter(i => RUN.ans[i]).length}/${g.all.length}</span></h5>
+            <div class="nums">${show.map(i => {
+              const st = RUN.res[i] === 1 ? 'ok' : isBad(i) ? 'no' : RUN.ans[i] ? 'done' : '';
+              const lbl = { ok: '答对', no: '答错', done: '已答', '': '未答' }[st];
+              return `<button class="${st} ${i === RUN.idx ? 'cur' : ''} ${RUN.mark[i] ? 'mk' : ''}" data-i="${i}" aria-label="第 ${i + 1} 题，${lbl}${RUN.mark[i] ? '，存疑' : ''}">${i + 1}</button>`;
+            }).join('')}</div>` : '';
+          }).join('') : `<p class="muted sh-none">${filter === 'mark' ? '没有标记存疑的题' : filter === 'un' ? '全部做完了' : '没有答错的题'}</p>`}
+        </div>
+        <div class="sh-foot">
+          <span class="legend"><i class="done"></i>已答<i class="ok"></i>答对<i class="no"></i>答错<i class="mk"></i>存疑</span>
+          ${isPaper && !RUN.done ? '<button class="btn primary" data-submit>交卷</button>' : ''}
+        </div>`;
+    };
+    render();
+    el.addEventListener('click', e => {
+      const b = e.target.closest('button');
+      if (!b) return;
+      if (b.dataset.f) { filter = b.dataset.f; render(); }
+      else if (b.dataset.i != null) { el.close(); go(+b.dataset.i); }
+      else if ('submit' in b.dataset) { el.close(); submit(); }
+      else if ('x' in b.dataset) el.close();
+    });
+    $('.nums .cur', body)?.scrollIntoView({ block: 'center' });
   }
 
   function go(i) {
-    if (i < 0 || i >= total) return;
+    if (i < 0 || i >= total || i === RUN.idx) return;
     flushQTime(RUN.idx);
     RUN.idx = i;
     RUN.qShownAt = Date.now();
@@ -3428,24 +3584,110 @@ route(/^\/run$/, async v => {
     if (isPaper) savePaperProgress();
     draw();
   }
+  const next = () => { if (RUN.idx < total - 1) go(RUN.idx + 1); else if (isPaper && !RUN.done) submit(); };
+
+  $('#prev').onclick = () => go(RUN.idx - 1);
+  $('#next').onclick = next;
+  $('#card').onclick = () => openSheet();
+  $('#pad').onclick = () => Scratchpad.toggle();
+  $('#mark').onclick = () => {
+    const i = RUN.idx;
+    RUN.mark[i] ? delete RUN.mark[i] : RUN.mark[i] = 1;
+    saveRun(); drawBars();
+    if (isPaper) savePaperProgress();
+  };
+  $('#star').onclick = () => {
+    if (!cur) return;
+    const on = Store.toggleStar(cur.q, RUN.locs[cur.i]);
+    toast(on ? '已收藏' : '已取消收藏'); syncNav(); drawBars();
+  };
+
+  /* ---- 分屏拖动 ---- */
+  const bar = $('#rsplit');
+  const setRatio = (r, save) => {
+    const key = wideRow() ? 'splitRow' : 'splitCol';
+    r = Math.max(20, Math.min(75, r));
+    main.style.setProperty(wideRow() ? '--mat-w' : '--mat-h', r + '%');
+    bar.setAttribute('aria-valuenow', Math.round(r));
+    bar.dataset.r = r;
+    if (save) LS.set('ui', { ...uiPref(), [key]: Math.round(r * 10) / 10 });
+  };
+  const ui = uiPref();
+  if (ui.splitRow) main.style.setProperty('--mat-w', ui.splitRow + '%');
+  if (ui.splitCol) main.style.setProperty('--mat-h', ui.splitCol + '%');
+  const ratioNow = () => { const p = uiPref(); return wideRow() ? p.splitRow || 50 : p.splitCol || 42; };
+  bar.addEventListener('pointerdown', e => {
+    e.preventDefault();
+    try { bar.setPointerCapture(e.pointerId); } catch (err) {}
+    bar.classList.add('on');
+    const move = ev => {
+      const r = main.getBoundingClientRect();
+      setRatio(wideRow() ? (ev.clientX - r.left) / r.width * 100 : (ev.clientY - r.top) / r.height * 100);
+    };
+    const up = () => {
+      bar.classList.remove('on');
+      bar.removeEventListener('pointermove', move);
+      bar.removeEventListener('pointerup', up);
+      bar.removeEventListener('pointercancel', up);
+      if (bar.dataset.r) setRatio(+bar.dataset.r, true);
+    };
+    bar.addEventListener('pointermove', move);
+    bar.addEventListener('pointerup', up);
+    bar.addEventListener('pointercancel', up);
+  });
+  bar.addEventListener('keydown', e => {
+    const d = { ArrowLeft: -5, ArrowUp: -5, ArrowRight: 5, ArrowDown: 5 }[e.key];
+    if (!d) return;
+    e.preventDefault(); e.stopPropagation();
+    setRatio(ratioNow() + d, true);
+  });
+
+  /* ---- 左右滑动切题：让开书写、横向滚动、系统边缘返回和文字选择 ---- */
+  let sw = null;
+  const canScrollX = el => {
+    for (; el && el !== main; el = el.parentElement) {
+      if (el.scrollWidth > el.clientWidth + 2 && /auto|scroll/.test(getComputedStyle(el).overflowX)) return true;
+    }
+    return false;
+  };
+  main.addEventListener('touchstart', e => {
+    sw = null;
+    const t = e.touches[0];
+    if (e.touches.length !== 1 || t.touchType === 'stylus' || Scratchpad.busyWriting()) return;
+    if (t.clientX < 24 || t.clientX > window.innerWidth - 24) return;
+    if (e.target.closest('input, textarea, .rsplit') || canScrollX(e.target)) return;
+    sw = { x: t.clientX, y: t.clientY, t: Date.now() };
+  }, { passive: true });
+  main.addEventListener('touchmove', e => {
+    if (!sw) return;
+    const t = e.touches[0], dx = Math.abs(t.clientX - sw.x), dy = Math.abs(t.clientY - sw.y);
+    if (e.touches.length !== 1 || (dy > 14 && dy > dx)) sw = null;
+  }, { passive: true });
+  main.addEventListener('touchcancel', () => { sw = null; }, { passive: true });
+  main.addEventListener('touchend', e => {
+    const s = sw; sw = null;
+    if (!s || Scratchpad.busyWriting() || !getSelection().isCollapsed) return;
+    const t = e.changedTouches[0], dx = t.clientX - s.x, dy = t.clientY - s.y;
+    if (Date.now() - s.t > 700 || Math.abs(dx) < 60 || Math.abs(dx) < 2 * Math.abs(dy)) return;
+    if (dx < 0) next(); else go(RUN.idx - 1);
+  }, { passive: true });
 
   document.onkeydown = e => {
     const tag = (e.target.tagName || '').toUpperCase();
-    if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || $('.layer')) return;
     if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;   // 复制、浏览器快捷键不能当成作答
     const k = e.key.toUpperCase();
     if (k.length === 1 && LETTERS.includes(k)) {
-      if (!curQ) return;
-      const idx = curQ.L.indexOf(k);
-      if (idx >= 0) { e.preventDefault(); choose(k, curQ.a.length > 1); }
+      if (!cur || cur.q.L.indexOf(k) < 0) return;
+      e.preventDefault(); choose(cur.i, cur.q, k);
       return;
     }
     if (e.key === 'ArrowLeft') { e.preventDefault(); go(RUN.idx - 1); }
     if (e.key === 'ArrowRight' || e.key === ' ') { e.preventDefault(); go(RUN.idx + 1); }
-    if (e.key === 'Enter') { const b = $('#ok'); if (b) b.click(); }
+    if (e.key === 'Enter' && tag !== 'BUTTON') { const b = $('#ok'); if (b) b.click(); }
   };
 
-  draw();
+  await draw();
 });
 
 /* ---------------- 随机练习 ---------------- */

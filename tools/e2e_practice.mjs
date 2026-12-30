@@ -24,6 +24,15 @@ async function open(viewport = PHONE, { touch = true, seed = null } = {}) {
     localStorage.setItem('__seeded', '1');
     for (const [k, v] of Object.entries(s)) localStorage.setItem(k, JSON.stringify(v));
   }, seed);
+  await ctx.addInitScript(() => {
+    window.firstChar = sel => {      // 第一个可见字的位置
+      const w = document.createTreeWalker(document.querySelector(sel), 4);
+      let n = w.nextNode(); while (n && !n.data.trim()) n = w.nextNode();
+      const g = document.createRange(), i = n.data.search(/\S/);
+      g.setStart(n, i); g.setEnd(n, i + 1);
+      return g.getClientRects()[0];
+    };
+  });
   const p = await ctx.newPage();
   p.errors = [];
   p.on('pageerror', e => p.errors.push(e.message));
@@ -67,8 +76,8 @@ await test('B1 专项可以按年份筛选，按钮高亮', async () => {
 await test('B2 网慢时点下一题，旧题不能再作答，记录不会错位', async () => {
   const p = await open();
   const [a] = await single(p);
+  await p.route(/data\/qs\/50\.json/, async r => { await new Promise(s => setTimeout(s, 2500)); await r.continue(); });
   await start(p, [a, 30000], { judge: 'each' });
-  await p.route(/data\/qs\/50\.json/, async r => { await new Promise(s => setTimeout(s, 1500)); await r.continue(); });
   await click(p, '#next');
   await p.waitForTimeout(200);
   await p.evaluate(() => { const o = document.querySelector('.opt'); if (o) o.click(); });
@@ -93,8 +102,8 @@ await test('B2 旧版已写错位置的错题，会按题号自动改正', async
 await test('B3 加载失败有提示，网络恢复后可重试', async () => {
   const p = await open();
   const [a] = await single(p);
-  await start(p, [a, 30000]);
   await p.route(/data\/qs\/50\.json/, r => r.abort());
+  await start(p, [a, 30000]);
   await click(p, '#next');
   await p.waitForSelector('#retry');
   assert.match(await p.textContent('#qbox'), /加载失败/);
@@ -115,15 +124,13 @@ await test('B9 专项列出全部 35 个地区', async () => {
 
 const penLine = (p, sel) => p.evaluate(sel => {
   const el = document.querySelector(sel);
-  const g = document.createRange(); g.selectNodeContents(el);
-  const r = g.getClientRects()[0], y = r.bottom - 1, x = r.left + 4;
+  const r = firstChar(sel), y = r.bottom - 1, x = r.left + 4;
   const f = (t, x, tg) => tg.dispatchEvent(new PointerEvent(t, { pointerId: 7, pointerType: 'pen', clientX: x, clientY: y, pressure: 0.5, button: 0, bubbles: true, cancelable: true }));
   f('pointerdown', x, el); for (let i = 1; i < 12; i++) f('pointermove', x + i * 6, window); f('pointerup', x + 66, window);
 }, sel);
 const penGap = (p, sel, layer = 'q') => p.evaluate(([sel, layer]) => {
   const S = window.eval('Scratchpad'), L = S.layers[layer], s = S.getRecord(L.key).strokes[0], o = s.o || { x: 0, y: 0 };
-  const g = document.createRange(); g.selectNodeContents(document.querySelector(sel));
-  const r = g.getClientRects()[0], h = L.host.getBoundingClientRect();
+  const r = firstChar(sel), h = L.host.getBoundingClientRect();
   return [Math.round(s.points[0].x + o.x + h.left - r.left), Math.round(s.points[0].y + o.y + h.top - r.bottom)];
 }, [sel, layer]);
 
@@ -170,6 +177,142 @@ await test('B12 三万条作答记录不丢，重开后仍完整', async () => {
   await go(p, '#/stats'); await click(p, '#reset'); await p.waitForTimeout(400);
   await p.reload({ waitUntil: 'networkidle' });
   assert.equal(await run(p, 'Store.log().length'), 0);
+});
+
+/* ---- 做题页骨架 ---- */
+const rect = (p, s) => p.evaluate(x => { const r = document.querySelector(x).getBoundingClientRect(); return { l: r.left, t: r.top, r: r.right, b: r.bottom, w: r.width, h: r.height }; }, s);
+const matLocs = (p, n = 5) => run(p, `(async()=>{const P=(await D.papers()).papers;let best=null;for(const x of P.slice(0,12)){if(!x.m['06'])continue;const st=x.m['06'][0];const qs=await getQs([...Array(${n}).keys()].map(i=>st+i));const len=(await getMat(qs[0])).length;if(qs.every(q=>q.g===qs[0].g)&&(!best||len>best[1]))best=[st,len]}return [...Array(${n}).keys()].map(i=>best[0]+i)})()`);
+async function swipe(p, x1, y1, x2, y2, { steps = 6, type } = {}) {
+  const c = await p.context().newCDPSession(p);
+  const send = (t, pts) => c.send('Input.dispatchTouchEvent', { type: t, touchPoints: pts });
+  await send('touchStart', [{ x: x1, y: y1 }]);
+  for (let i = 1; i <= steps; i++) await send('touchMove', [{ x: x1 + (x2 - x1) * i / steps, y: y1 + (y2 - y1) * i / steps }]);
+  await send('touchEnd', []);
+  await p.waitForTimeout(250);
+}
+
+await test('骨架：全屏做题、导航隐藏、底栏固定，三种尺寸都不横向溢出', async () => {
+  for (const vp of [PHONE, PAD_V, PAD_H]) {
+    const p = await open(vp);
+    await start(p, await matLocs(p));
+    assert.equal(await p.isVisible('.side'), false);
+    const f = await rect(p, '.rfoot');
+    assert.ok(Math.abs(f.b - vp.height) < 1, '底栏应贴底');
+    for (const b of ['#prev', '#mark', '#card', '#pad', '#next', '#quit', '#star']) { const r = await rect(p, b); assert.ok(r.h >= 44 && r.w >= 44, `${b} 触控区 ${r.w}x${r.h}`); }
+    assert.ok(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth && document.querySelector('#rq').scrollWidth <= document.querySelector('#rq').clientWidth + 1), '不应横向溢出');
+    await click(p, '#quit'); await p.waitForTimeout(200);
+    assert.equal(await p.isVisible('.side'), true);
+    assert.deepEqual(p.errors, []);
+  }
+});
+
+await test('骨架 B7：横屏左材料右题目，竖屏上下分屏，材料默认展开', async () => {
+  for (const [vp, row] of [[PHONE, false], [PAD_V, false], [PAD_H, true]]) {
+    const p = await open(vp);
+    await start(p, await matLocs(p));
+    const m = await rect(p, '#rmat'), q = await rect(p, '#rq');
+    assert.ok(m.h > 80 && q.h > 80);
+    if (row) assert.ok(m.r <= q.l && Math.abs(m.t - q.t) < 2); else assert.ok(m.b <= q.t && Math.abs(m.l - q.l) < 2);
+    assert.ok((await p.textContent('#rmat')).trim().length > 50);
+  }
+});
+
+await test('骨架：比例可拖动、限制范围并记住', async () => {
+  for (const vp of [PHONE, PAD_H]) {
+    const p = await open(vp), row = vp === PAD_H;
+    await start(p, await matLocs(p));
+    const s = await rect(p, '#rsplit'), a = await rect(p, '#rmat'), M = await rect(p, '#rmain');
+    const x = (s.l + s.r) / 2, y = (s.t + s.b) / 2;
+    const to = row ? [M.l + M.w * .3, y] : [x, M.t + M.h * .25];
+    await swipe(p, x, y, to[0], to[1]);
+    const b = await rect(p, '#rmat');
+    assert.ok(row ? b.w < a.w - 80 : b.h < a.h - 40, `拖动后应变小 ${JSON.stringify([a, b])}`);
+    assert.equal(await run(p, 'RUN.idx'), 0, '拖分屏不能触发切题');
+    await p.reload({ waitUntil: 'networkidle' }); await p.waitForSelector('.opt');
+    const c = await rect(p, '#rmat');
+    assert.ok(Math.abs(c.w - b.w) < 3 && Math.abs(c.h - b.h) < 3, '刷新后应保持比例');
+    const s2 = await rect(p, '#rsplit');
+    await swipe(p, (s2.l + s2.r) / 2, (s2.t + s2.b) / 2, row ? 30 : x, row ? y : 30);
+    const d = await rect(p, '#rmat');
+    assert.ok((row ? d.w / M.w : d.h / M.h) > .19, '不能拖到看不见');
+    assert.equal(await run(p, 'JSON.stringify(GhSync.localSnapshot()).includes("split")'), false, '界面偏好不进同步数据');
+  }
+});
+
+await test('骨架 B6：同组题切换时材料位置不动，题目回到顶部', async () => {
+  const p = await open(PHONE);
+  await start(p, await matLocs(p));
+  await p.evaluate(() => { window.__m = document.querySelector('.matbox'); document.querySelector('#rmat').scrollTop = 60; document.querySelector('#rq').scrollTop = 90; });
+  const top = await p.evaluate(() => document.querySelector('#rmat').scrollTop);
+  assert.ok(top > 0, '材料应可独立滚动');
+  await click(p, '#next'); await at(p, 2); await p.waitForTimeout(150);
+  const r = await p.evaluate(() => [document.querySelector('#rmat').scrollTop, document.querySelector('#rq').scrollTop, window.__m === document.querySelector('.matbox')]);
+  assert.deepEqual(r, [top, 0, true]);
+});
+
+await test('骨架：答题卡按模块分组，可筛未答和存疑，可跳题', async () => {
+  const p = await open(PHONE);
+  await run(p, `(async()=>{const x=(await D.papers()).papers[0];const L=Object.values(x.m).flatMap(([s,n])=>[...Array(n).keys()].map(i=>s+i));startRun('paper',x.t,L,{paper:0})})()`);
+  await p.waitForSelector('.opt');
+  await click(p, '.opt'); await click(p, '#mark'); await click(p, '#card');
+  await p.waitForSelector('.sheet .nums');
+  const n = await run(p, 'D.papers().then(d=>Object.keys(d.papers[0].m).length)');
+  assert.equal(await p.locator('.sh-body h5').count(), n);
+  await click(p, '[data-f="un"]');
+  assert.equal(await p.locator('.sh-body .nums button').count(), await run(p, 'RUN.locs.length') - 1);
+  await click(p, '[data-f="mark"]');
+  assert.deepEqual(await p.locator('.sh-body .nums button').allTextContents(), ['1']);
+  await click(p, '[data-f="all"]'); await click(p, '.nums [data-i="57"]'); await at(p, 58);
+  assert.equal(await p.locator('.layer').count(), 0);
+  // 存疑随套卷进度保存
+  await click(p, '#quit'); await p.waitForSelector('#resume'); await click(p, '#resume'); await p.waitForSelector('.opt');
+  assert.deepEqual(await run(p, '[RUN.idx,RUN.mark[0]]'), [57, 1]);
+});
+
+await test('骨架：左右滑动切题，竖向滚动、宽表格、书写时不误触', async () => {
+  const p = await open(PHONE);
+  const L = await matLocs(p);
+  await start(p, L);
+  const q = await rect(p, '#rq'), y = q.t + 30;
+  await swipe(p, 320, y, 80, y + 8); assert.equal(await run(p, 'RUN.idx'), 1, '左滑到下一题');
+  await swipe(p, 80, y, 320, y + 8); assert.equal(await run(p, 'RUN.idx'), 0, '右滑回上一题');
+  await swipe(p, 200, q.b - 40, 150, q.t + 20); assert.equal(await run(p, 'RUN.idx'), 0, '竖向滚动不切题');
+  await swipe(p, 8, y, 300, y); await swipe(p, 385, y, 100, y); assert.equal(await run(p, 'RUN.idx'), 0, '屏幕边缘留给系统手势');
+  assert.equal(await run(p, 'JSON.stringify(RUN.ans)'), '{}', '滑动不能选中选项');
+  await click(p, '#pad');
+  await swipe(p, 320, y, 80, y + 8); assert.equal(await run(p, 'RUN.idx'), 0, '手写时不切题');
+  assert.equal(await run(p, 'Scratchpad.getRecord(Scratchpad.qid).strokes.length'), 1, '手写应留下笔迹');
+  await click(p, '#pad');
+  await swipe(p, 320, y, 80, y + 8); assert.equal(await run(p, 'RUN.idx'), 1, '收起草稿后恢复滑动切题');
+  // 宽表格图
+  const wide = await run(p, `(async()=>{const m=await D.mat();for(const [pi,x] of (await D.papers()).papers.entries()){if(!x.m['06'])continue;const [st,n]=x.m['06'];const g=m[pi]&&m[pi]['06'];if(!g)continue;const k=g.findIndex(h=>/width="6\\d\\d/.test(h));if(k<0)continue;const qs=await getQs([...Array(n).keys()].map(i=>st+i));const j=qs.findIndex(q=>q.g===k);if(j>=0)return st+j}})()`);
+  await start(p, [L[0], wide, L[1]]); await click(p, '#next'); await at(p, 2);
+  await p.waitForFunction(() => { const x = document.querySelector('#rmat .xs'); return x && x.scrollWidth > x.clientWidth + 5 && x.clientHeight > 30; });
+  await p.evaluate(() => document.querySelector('#rmat .xs').scrollIntoView({ block: 'start' }));
+  const w = await rect(p, '#rmat .xs');
+  await swipe(p, 320, w.t + 20, 80, w.t + 20);
+  assert.equal(await run(p, 'RUN.idx'), 1, '在宽表格上横滑只滚动表格');
+  assert.ok(await p.evaluate(() => document.querySelector('#rmat .xs').scrollLeft) > 20);
+});
+
+await test('骨架：材料上的笔迹同组共用，题目笔迹各题独立，仅 Pencil 时手指不留痕', async () => {
+  const p = await open(PAD_H);
+  await start(p, await matLocs(p));
+  await penLine(p, '[data-sp="mat"]'); await penLine(p, '[data-sp="stem"]');
+  const cnt = () => run(p, '[Scratchpad.getRecord(Scratchpad.layers.mat.key).strokes.length,Scratchpad.getRecord(Scratchpad.qid).strokes.length]');
+  assert.deepEqual(await cnt(), [1, 1]);
+  await p.waitForTimeout(900);
+  await click(p, '#next'); await at(p, 2); await p.waitForTimeout(150);
+  assert.deepEqual(await cnt(), [1, 0]);
+  const r = await rect(p, '.stem');
+  await swipe(p, r.l + 30, r.t + 10, r.l + 60, r.t + 12);
+  assert.deepEqual(await cnt(), [1, 0], '默认只认 Pencil');
+  const g0 = await penGap(p, '[data-sp="mat"]', 'mat');
+  await p.setViewportSize(PAD_V); await p.waitForTimeout(400);
+  const g1 = await penGap(p, '[data-sp="mat"]', 'mat');
+  assert.ok(Math.abs(g1[0] - g0[0]) <= 2 && Math.abs(g1[1] - g0[1]) <= 2, `材料笔迹 ${g0} -> ${g1}`);
+  await click(p, '#pad'); await click(p, '#spUndo');
+  assert.deepEqual(await cnt(), [0, 0], '撤销作用于最近一笔');
 });
 
 /* ==== 后续测试插在这里 ==== */
