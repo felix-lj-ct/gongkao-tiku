@@ -573,6 +573,165 @@ await test('兼容：登录迁移时，已归档的大日志整份带走', async
 
 /* ==== 后续测试插在这里 ==== */
 
+await test('B14 材料错绑修复：照片原题（loc=4052）无材料，切题不残留上一题材料', async () => {
+  const p = await open({ width: 1024, height: 768 });
+  // 4034 为卷34言语第1题（真带生成式AI材料），4052 为同卷言语语句排序（已解除错绑）
+  await start(p, [4034, 4052], { judge: 'each' });
+  assert.equal(await p.evaluate(() => document.querySelector('#rmain').classList.contains('has-mat')), true, '第1题应显示材料');
+  assert.match(await p.textContent('#rmat'), /生成式人工智能/);
+  await click(p, '#next');
+  await at(p, 2);
+  const st = await p.evaluate(() => ({
+    hasMat: document.querySelector('#rmain').classList.contains('has-mat'),
+    matText: document.querySelector('#rmat').textContent.trim(),
+    stem: document.querySelector('.stem').textContent,
+  }));
+  assert.equal(st.hasMat, false, '无材料语句排序题不应再分屏');
+  assert.equal(st.matText, '', '切到无材料题后材料区必须清空');
+  assert.match(st.stem, /动画电影若想在更广阔的范围内获得市场认可/);
+  assert.deepEqual(p.errors, []);
+});
+
+await test('B15 双击题面空白区自动启停草稿板，选项/按钮/Apple Pencil 不误触', async () => {
+  const p = await open({ width: 1024, height: 768 });
+  await start(p, [4034, 4052], { judge: 'each' });
+  const dispatchTap = (sel, pointerType = 'touch', dx = 0, dy = 0) => p.evaluate(({ s, pt, dx, dy }) => {
+    const el = document.querySelector(s);
+    const r = el.getBoundingClientRect();
+    const x = r.left + r.width * 0.5, y = r.top + r.height * 0.5;
+    const base = { bubbles: true, cancelable: true, isPrimary: true, pointerId: 11, pointerType: pt, button: 0, clientX: x, clientY: y };
+    el.dispatchEvent(new PointerEvent('pointerdown', base));
+    el.dispatchEvent(new PointerEvent('pointerup', { ...base, clientX: x + dx, clientY: y + dy }));
+  }, { s: sel, pt: pointerType, dx, dy });
+
+  // 1. 双击题面空白/题干 -> 开启草稿板
+  assert.equal(await run(p, 'Scratchpad.expanded'), false);
+  await dispatchTap('.stem', 'touch');
+  await p.waitForTimeout(80);
+  await dispatchTap('.stem', 'touch');
+  assert.equal(await run(p, 'Scratchpad.expanded'), true, '手指双击题面应开启草稿板');
+  assert.ok(await p.locator('#spBar .sp-pill').isVisible());
+
+  // 2. 用 Apple Pencil 快速双点 -> 画笔迹，绝不关闭草稿板
+  await dispatchTap('.stem', 'pen');
+  await p.waitForTimeout(80);
+  await dispatchTap('.stem', 'pen');
+  assert.equal(await run(p, 'Scratchpad.expanded'), true, 'Pencil 快速双点不能误关草稿板');
+
+  // 等 penAt 冷却后再测手指双击关闭
+  await p.waitForTimeout(550);
+
+  // 3. 双击选项 -> 不切换草稿板（只选答案）
+  await dispatchTap('.opt', 'touch');
+  await p.waitForTimeout(80);
+  await dispatchTap('.opt', 'touch');
+  assert.equal(await run(p, 'Scratchpad.expanded'), true, '双击选项不能误关草稿板');
+
+  // 4. 双击分屏分隔条 -> 不切换草稿板
+  await dispatchTap('#rsplit', 'touch');
+  await p.waitForTimeout(80);
+  await dispatchTap('#rsplit', 'touch');
+  assert.equal(await run(p, 'Scratchpad.expanded'), true, '双击分隔条不能误关草稿板');
+
+  // 5. 大位移拖动 -> 不切换草稿板
+  await dispatchTap('.stem', 'touch', 40, 0);
+  await p.waitForTimeout(80);
+  await dispatchTap('.stem', 'touch', 40, 0);
+  assert.equal(await run(p, 'Scratchpad.expanded'), true, '大位移滑动不能误判为双击');
+
+  // 6. 再次手指双击材料区空白 -> 关闭草稿板
+  await dispatchTap('.mbody', 'touch');
+  await p.waitForTimeout(80);
+  await dispatchTap('.mbody', 'touch');
+  assert.equal(await run(p, 'Scratchpad.expanded'), false, '再次双击材料区应关闭草稿板');
+  assert.deepEqual(p.errors, []);
+});
+
+await test('B16 默认开启草稿板持久化、切题自动展开且不阻挡手指点选', async () => {
+  const p = await open({ width: 1024, height: 768 });
+  await start(p, [4052, 213], { judge: 'each' });
+  await click(p, '#pad');
+  await p.waitForSelector('#spAuto');
+  await click(p, '#spAuto');
+  assert.equal(await run(p, 'Store.prefs().autoScratch.on'), true);
+
+  // 刷新页面后重新进入做题页，应自动开启草稿板
+  await p.reload({ waitUntil: 'networkidle' });
+  await start(p, [4052, 213], { judge: 'each' });
+  assert.equal(await run(p, 'Scratchpad.expanded'), true, '重新进题应默认开启草稿板');
+  assert.equal(await p.getAttribute('#spAuto', 'aria-pressed'), 'true');
+
+  // 默认开启状态下，手指点击选项仍可正常作答
+  await p.locator('.opt').first().click();
+  await p.waitForSelector('.exp');
+  assert.equal(await run(p, 'RUN.ans[0]'), 'A', '默认开草稿板时手指点选选项必须可用');
+
+  // 手动关闭后切下一题，按约定重新自动展开
+  await click(p, '#spClose');
+  assert.equal(await run(p, 'Scratchpad.expanded'), false);
+  await click(p, '#next');
+  await at(p, 2);
+  assert.equal(await run(p, 'Scratchpad.expanded'), true, '切到下一题时应重新默认展开草稿板');
+
+  // 关闭默认开关后，再次进题不自动展开
+  await click(p, '#spAuto');
+  await click(p, '#spClose');
+  await p.reload({ waitUntil: 'networkidle' });
+  await start(p, [4052, 213], { judge: 'each' });
+  assert.equal(await run(p, 'Scratchpad.expanded'), false, '关闭偏好后不再默认展开');
+  assert.deepEqual(p.errors, []);
+});
+
+await test('B17 iPad 1024×768 / 1180×820 一屏看全题干与全部选项，短选项 2×2 / 长选项单列', async () => {
+  // 1024×768 4:3 横屏
+  const p = await open({ width: 1024, height: 768 });
+  await start(p, [4052, 213, 6482], { judge: 'each' });
+  const checkFit = () => p.evaluate(() => {
+    const rq = document.querySelector('#rq').getBoundingClientRect();
+    const stem = document.querySelector('.stem').getBoundingClientRect();
+    const opts = [...document.querySelectorAll('.opt')];
+    const last = opts[opts.length - 1].getBoundingClientRect();
+    const twoCol = document.querySelector('#opts').classList.contains('two-col');
+    return { fit: stem.top >= rq.top - 1 && last.bottom <= rq.bottom + 1, twoCol, n: opts.length };
+  });
+
+  // 4052: 6句语句排序 + 短选项 -> 2×2 且一屏全显
+  const r1 = await checkFit();
+  assert.equal(r1.twoCol, true, '语句排序短选项应启用 2×2 网格');
+  assert.equal(r1.fit, true, '1024×768 下语句排序应一屏看全题干和 4 个选项');
+
+  // 213: 判断推理中等选项 -> 2×2 且一屏全显
+  await click(p, '#next'); await at(p, 2);
+  const r2 = await checkFit();
+  assert.equal(r2.twoCol, true, '中等长度选项应启用 2×2 网格');
+  assert.equal(r2.fit, true, '1024×768 下常规判断推理应一屏看全');
+
+  // 6482: 超长选项 (>80字) -> 回退单列
+  await click(p, '#next'); await at(p, 3);
+  const r3 = await checkFit();
+  assert.equal(r3.twoCol, false, '超长选项应自动回退单列');
+
+  // 1180×820 宽横屏资料分析分屏题 -> 分屏 + 2×2 + 一屏全显
+  const p2 = await open(PAD_H);
+  await start(p2, [109], { judge: 'each' });
+  const r4 = await p2.evaluate(() => {
+    const rq = document.querySelector('#rq').getBoundingClientRect();
+    const stem = document.querySelector('.stem').getBoundingClientRect();
+    const opts = [...document.querySelectorAll('.opt')];
+    const last = opts[opts.length - 1].getBoundingClientRect();
+    return {
+      hasMat: document.querySelector('#rmain').classList.contains('has-mat'),
+      twoCol: document.querySelector('#opts').classList.contains('two-col'),
+      fit: stem.top >= rq.top - 1 && last.bottom <= rq.bottom + 1,
+    };
+  });
+  assert.equal(r4.hasMat, true);
+  assert.equal(r4.twoCol, true);
+  assert.equal(r4.fit, true, '1180×820 下资料分析题应一屏看全');
+  assert.deepEqual(p.errors, []);
+  assert.deepEqual(p2.errors, []);
+});
+
 console.log(`\n${passed} 通过，${failed} 失败；api.github.com 请求 ${ghCalls} 次`);
 await browser.close();
 process.exit(failed || ghCalls ? 1 : 0);

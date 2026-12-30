@@ -81,10 +81,10 @@ async function getSavedQs(kind) {
   return ids.map((id, i) => ({ id, rec: map[id], q: qs[i] })).filter(x => x.q && String(x.q.id) === x.id);
 }
 async function getMat(q) {
-  if (q.g == null || q.g < 0) return '';
+  if (!q || q.g == null || !Number.isInteger(q.g) || q.g < 0) return '';
   const m = await D.mat();
   const g = m[q.p] && m[q.p][q.m];
-  return (g && g[q.g]) || '';
+  return (Array.isArray(g) && g[q.g]) || '';
 }
 
 /* ---------------- 本地存储（按账号隔离） ----------------
@@ -506,6 +506,8 @@ const Store = {
       LS.set('lastPaper', val);
     } else if (section === 'drill' && val && typeof val === 'object') {
       p.drill = { ...val, ts };
+    } else if (section === 'autoScratch') {
+      p.autoScratch = { on: !!val, ts };
     }
     LS.set('prefs', p);
     Sync.touch();
@@ -824,6 +826,9 @@ function normalizePrefs(raw, legacyLastPaper) {
     if (raw.drill && typeof raw.drill === 'object') {
       out.drill = { ...raw.drill, ts: Number(raw.drill.ts) || 0 };
     }
+    if (raw.autoScratch && typeof raw.autoScratch === 'object') {
+      out.autoScratch = { on: !!raw.autoScratch.on, ts: Number(raw.autoScratch.ts) || 0 };
+    }
   }
   if (!out.lastPaper && legacyLastPaper != null) {
     out.lastPaper = { pid: legacyLastPaper, ts: 0 };
@@ -835,7 +840,7 @@ function mergePrefs(localPrefs, remotePrefs) {
   const l = normalizePrefs(localPrefs, null);
   const r = normalizePrefs(remotePrefs, null);
   const out = {};
-  for (const key of ['lastPaper', 'drill']) {
+  for (const key of ['lastPaper', 'drill', 'autoScratch']) {
     const lv = l[key], rv = r[key];
     if (lv && !rv) out[key] = { ...lv };
     else if (!lv && rv) out[key] = { ...rv };
@@ -1869,6 +1874,7 @@ async function openPaper(pid, fresh, limit = 0, rs = 0) {
 }
 // 判题方式：each 每题立即看答案（背题），end 做完统一对答案（做题）
 const judgePref = () => ((Store.prefs().drill || {}).judge === 'end' ? 'end' : 'each');
+const autoScratchPref = () => !!(Store.prefs().autoScratch && Store.prefs().autoScratch.on);
 const judgeSeg = () => `<div class="jseg" role="group" aria-label="练习方式">
   ${[['each', '背题模式', '每题立即看答案'], ['end', '做题模式', '做完统一对答案']].map(([k, t, d]) => `<button data-judge="${k}" aria-pressed="${judgePref() === k}"><b>${t}</b><span>${d}</span></button>`).join('')}</div>`;
 function bindJudgeSeg(root) {
@@ -2022,13 +2028,13 @@ const Scratchpad = {
   },
 
   // 底栏「草稿」按钮：展开/收起工具条。收起后手指恢复点选和滚动
-  toggle(on = !this.expanded) {
+  toggle(on = !this.expanded, opts = {}) {
     this.expanded = on;
     if (on && !this.opened) {
       this.opened = true;
-      if (window.innerWidth <= 600) this.inputMode = 'all';   // 手机上没有 Pencil，直接用手写
+      if (!opts.auto && window.innerWidth <= 600) this.inputMode = 'all';   // 手机手动开启时默认用手写
     }
-    if (this.inputMode === 'all') this.drawActive = on;
+    if (this.inputMode === 'all') this.drawActive = opts.auto ? false : on;
     this.applyLayerState();
     this.renderBar();
   },
@@ -2565,6 +2571,7 @@ const Scratchpad = {
     }
     if (!this.expanded) { this.barEl.innerHTML = ''; return; }
 
+    const autoOn = autoScratchPref();
     this.barEl.innerHTML = `<div class="sp-pill">
       <span class="sp-handle" id="spDrag" title="拖动位置">⋮⋮</span>
       <div class="sp-seg" role="group" aria-label="画布底色">
@@ -2590,6 +2597,7 @@ const Scratchpad = {
         <button type="button" class="sp-btn ${this.inputMode === 'all' ? 'on' : ''}" data-imode="all" title="手指、鼠标、触控笔均可画">手+笔</button>
       </div>
       ${this.inputMode === 'all' ? `<button type="button" class="sp-btn ${this.drawActive ? 'accent-on' : ''}" id="spToggleDraw">${this.drawActive ? '书写中' : '点选中'}</button>` : ''}
+      <button type="button" class="sp-btn ${autoOn ? 'on' : ''}" id="spAuto" aria-pressed="${autoOn}" title="进入做题页及切题时默认开启草稿板">默认开</button>
       <button type="button" class="sp-btn sp-close" id="spClose" title="收起工具条">×</button>
     </div>`;
 
@@ -2626,6 +2634,12 @@ const Scratchpad = {
     if (td) td.onclick = () => {
       this.drawActive = !this.drawActive;
       this.applyLayerState();
+      this.renderBar();
+    };
+    $('#spAuto', this.barEl).onclick = () => {
+      const next = !autoScratchPref();
+      Store.setPref('autoScratch', next);
+      toast(next ? '已开启：进题默认打开草稿板' : '已关闭：不再默认打开草稿板');
       this.renderBar();
     };
     $('#spClose', this.barEl).onclick = () => this.toggle(false);
@@ -3309,6 +3323,17 @@ function renderGhSync(v) {
 
       <div class="card gh-card">
         <div class="sec-title" style="margin:0 0 12px">
+          <h3>做题偏好</h3>
+          <span>本机保存，随备份与云同步一起漫游</span>
+        </div>
+        <label class="gh-toggle" for="prefAutoScratch">
+          <input id="prefAutoScratch" type="checkbox" ${autoScratchPref() ? 'checked' : ''} />
+          <span><b>进入题目默认开启草稿板</b><i>进入套卷、专项、错题重练及切题时自动展开草稿板（仅 Pencil 直写，手指点选与滚动不受阻挡）；也可在草稿工具条随时开关</i></span>
+        </label>
+      </div>
+
+      <div class="card gh-card">
+        <div class="sec-title" style="margin:0 0 12px">
           <h3>离线备份（无需 Token）</h3>
           <span>导入时会与当前本地记录合并</span>
         </div>
@@ -3385,6 +3410,11 @@ function renderGhSync(v) {
     if (autoChk) autoChk.onchange = () => {
       GhSync.save({ autoSync: !!autoChk.checked });
       toast(autoChk.checked ? '已开启自动安全云同步' : '已关闭自动云同步');
+    };
+    const autoSpChk = $('#prefAutoScratch', v);
+    if (autoSpChk) autoSpChk.onchange = () => {
+      Store.setPref('autoScratch', !!autoSpChk.checked);
+      toast(autoSpChk.checked ? '已开启：进题默认打开草稿板' : '已关闭：不再默认打开草稿板');
     };
 
     $('#ghForm', v).onsubmit = e => {
@@ -3940,9 +3970,22 @@ route(/^\/run$/, async v => {
       return;
     }
     paint(i, q, mat);
-    if (turned) pane.scrollTop = 0;
+    if (turned) {
+      pane.scrollTop = 0;
+      if (autoScratchPref() && !paused) Scratchpad.toggle(true, { auto: true });
+    }
     shown = i;
     if (turned) getQs(run.locs.slice(i + 1, i + 4)).catch(() => {});   // 预取后面几题
+  }
+
+  function useTwoColOpts(q, hasMat) {
+    if (!q || !Array.isArray(q.o) || q.o.length !== 4) return false;
+    const limit = hasMat ? 16 : 28;
+    return q.o.every(o => {
+      if (!o || /<(img|table|br)\b/i.test(o)) return false;
+      const plain = o.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
+      return plain.length > 0 && plain.length <= limit;
+    });
   }
 
   function paint(i, q, mat) {
@@ -3958,6 +4001,7 @@ route(/^\/run$/, async v => {
       matPane.scrollTop = 0;
       Scratchpad.mountMat($('.matbox', matPane), 'mat:' + key);
     }
+    const twoCol = useTwoColOpts(q, !!mat);
     box.innerHTML = `<div class="qcard">
       <div class="qhead">
         <span class="no">第 ${no(i)} 题</span>
@@ -3967,7 +4011,7 @@ route(/^\/run$/, async v => {
         ${multi ? '<span class="tag">多选</span>' : ''}
       </div>
       <div class="stem" data-sp="stem">${q.s.replace(/\n/g, '<br>')}</div>
-      <div class="opts" id="opts">
+      <div class="opts${twoCol ? ' two-col' : ''}" id="opts">
         ${q.o.map((o, k) => {
           const L = q.L[k] || LETTERS[k];
           let cls = 'opt';
@@ -4264,6 +4308,38 @@ route(/^\/run$/, async v => {
     if (!d) return;
     e.preventDefault(); e.stopPropagation();
     setRatio(ratioNow() + d, true);
+  });
+
+  /* ---- 双击题面/材料空白区快速启停草稿板（仅手指/鼠标，排除笔写与交互控件） ---- */
+  const NO_DBL = 'button, a, input, textarea, select, label, summary, .opt, .rchip, .rsplit, .sp-bar, .layer';
+  let tapDown = null, lastTap = null;
+  const resetTap = () => { tapDown = null; };
+  main.addEventListener('pointerdown', e => {
+    if (paused || e.isPrimary === false || e.pointerType === 'pen') { resetTap(); lastTap = null; return; }
+    if (e.pointerType === 'mouse' && e.button !== 0) { resetTap(); return; }
+    if (Scratchpad.activePointerId != null || Date.now() - Scratchpad.penAt < 500) { resetTap(); lastTap = null; return; }
+    if (e.target && e.target.closest && e.target.closest(NO_DBL)) { resetTap(); lastTap = null; return; }
+    tapDown = { x: e.clientX, y: e.clientY, t: Date.now(), id: e.pointerId, type: e.pointerType || 'mouse' };
+  });
+  main.addEventListener('pointercancel', resetTap);
+  pane.addEventListener('scroll', resetTap, { passive: true });
+  matPane.addEventListener('scroll', resetTap, { passive: true });
+  main.addEventListener('pointerup', e => {
+    const d = tapDown;
+    tapDown = null;
+    if (!d || paused || e.pointerType === 'pen' || e.pointerId !== d.id) return;
+    if (Scratchpad.activePointerId != null || Date.now() - Scratchpad.penAt < 500) { lastTap = null; return; }
+    if (e.target && e.target.closest && e.target.closest(NO_DBL)) { lastTap = null; return; }
+    const now = Date.now();
+    if (now - d.t > 280 || Math.hypot(e.clientX - d.x, e.clientY - d.y) > 18) { lastTap = null; return; }
+    if (lastTap && lastTap.type === d.type && (now - lastTap.t) >= 35 && (now - lastTap.t) <= 360
+        && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) <= 28) {
+      lastTap = null;
+      try { const sel = getSelection(); if (sel && !sel.isCollapsed) sel.removeAllRanges(); } catch (err) {}
+      Scratchpad.toggle();
+    } else {
+      lastTap = { x: e.clientX, y: e.clientY, t: now, type: d.type };
+    }
   });
 
   /* ---- 左右滑动切题：让开书写、横向滚动、系统边缘返回和文字选择 ---- */

@@ -558,6 +558,37 @@ async function runTests() {
     assert.equal(hFail.fetchCalls.filter(c => c.opts && c.opts.method === 'PUT').length, 0);
   });
 
+  // 9. autoScratch preference persists in prefs, merges by timestamp, and survives export/cloud sync
+  await test('Prefs: autoScratch persists, merges by timestamp, and syncs in snapshot', async () => {
+    const h = createHarness();
+    assert.equal(h.api.Store.prefs().autoScratch, undefined);
+    h.api.Store.setPref('autoScratch', true);
+    const p1 = h.api.Store.prefs();
+    assert.equal(p1.autoScratch.on, true);
+    assert.ok(p1.autoScratch.ts > 0);
+
+    // Exported snapshot includes prefs.autoScratch
+    const snap = h.api.GhSync.localSnapshot();
+    assert.equal(snap.prefs.autoScratch.on, true);
+
+    // Remote newer false wins over older local true
+    const newerTs = p1.autoScratch.ts + 5000;
+    const mergedOff = h.api.GhSync.computeMerged({
+      schemaVersion: 2,
+      wrong: {}, star: {}, log: [], paper: {},
+      prefs: { autoScratch: { on: false, ts: newerTs } },
+    });
+    assert.equal(mergedOff.prefs.autoScratch.on, false);
+
+    // Remote older false loses to newer local true
+    const mergedOn = h.api.GhSync.computeMerged({
+      schemaVersion: 2,
+      wrong: {}, star: {}, log: [], paper: {},
+      prefs: { autoScratch: { on: false, ts: Math.max(1, p1.autoScratch.ts - 5000) } },
+    });
+    assert.equal(mergedOn.prefs.autoScratch.on, true);
+  });
+
   console.log(`\nALL ${passed} TESTS PASSED`);
 }
 
