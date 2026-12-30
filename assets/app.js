@@ -36,6 +36,8 @@ function J(url) {
   if (_cache.has(url)) return _cache.get(url);
   const p = fetch(url).then(r => { if (!r.ok) throw new Error('加载失败: ' + url); return r.json(); });
   _cache.set(url, p);
+  // 失败的请求不能留在缓存里，否则网络恢复后也永远打不开
+  p.catch(() => { if (_cache.get(url) === p) _cache.delete(url); });
   return p;
 }
 const D = {
@@ -53,6 +55,29 @@ async function getQs(locs) {
   return locs.map(l => map.get(Math.floor(l / SHARD))[l % SHARD]);
 }
 const getQ = async loc => (await getQs([loc]))[0];
+// 错题/收藏按题号取题。旧版网慢时可能把题号配上别的题的位置（loc），这里核对并改正
+async function getSavedQs(kind) {
+  const map = Store[kind]();
+  const ids = Object.keys(map).sort((a, b) => (map[b].t || 0) - (map[a].t || 0));
+  const qs = await getQs(ids.map(id => (map[id].loc >= 0 ? map[id].loc : 0)));
+  const bad = ids.map((id, i) => i).filter(i => !qs[i] || String(qs[i].id) !== ids[i]);
+  if (bad.length) {
+    const idx = await D.index(), fixed = [];
+    for (const i of bad) {
+      const pos = idx.qids.indexOf(Number(ids[i]));
+      if (pos >= 0) fixed.push([i, idx.locs[pos]]);
+    }
+    const right = await getQs(fixed.map(x => x[1]));
+    const cur = Store[kind]();
+    fixed.forEach(([i, loc], j) => {
+      qs[i] = right[j];
+      map[ids[i]].loc = loc;
+      if (cur[ids[i]]) cur[ids[i]].loc = loc;
+    });
+    LS.set(kind, cur);
+  }
+  return ids.map((id, i) => ({ id, rec: map[id], q: qs[i] })).filter(x => x.q && String(x.q.id) === x.id);
+}
 async function getMat(q) {
   if (q.g == null || q.g < 0) return '';
   const m = await D.mat();
@@ -65,16 +90,129 @@ const NS = { cur: '' };   // '' = 未登录/本地模式；'.u<用户名>' = 某
 const LS = {
   key(k) { return 'xc' + NS.cur + '.' + k; },
   get(k, d) { try { const v = localStorage.getItem(LS.key(k)); return v ? JSON.parse(v) : d; } catch (e) { return d; } },
-  set(k, v) { try { localStorage.setItem(LS.key(k), JSON.stringify(v)); } catch (e) {} },
+  set(k, v) { return LS.setText(k, JSON.stringify(v)); },
+  setText(k, text) {
+    try { localStorage.setItem(LS.key(k), text); return true; }
+    catch (e) { warnStorage(); return false; }
+  },
+  del(k) { try { localStorage.removeItem(LS.key(k)); } catch (e) {} },
   getRaw(ns, k) { try { const v = localStorage.getItem('xc' + ns + '.' + k); return v ? JSON.parse(v) : null; } catch (e) { return null; } },
   delRaw(ns, k) { try { localStorage.removeItem('xc' + ns + '.' + k); } catch (e) {} },
 };
 function setNs(name) { NS.cur = name ? '.u' + name : ''; }
 
+let _storageWarnAt = 0;
+function warnStorage() {
+  const now = Date.now();
+  if (now - _storageWarnAt < 60000) return;
+  _storageWarnAt = now;
+  toast('本机存储空间不足，新记录可能存不下，请到「云同步」页导出备份');
+}
+
+/* 作答日志：平时整份放 localStorage；超过 LOG_INLINE_MAX 后完整日志转存 IndexedDB，
+   localStorage 只留最近 LOG_TAIL 条，避免写满后静默丢记录。对外读写的格式不变。 */
+const LOG_CAP = 30000;
+const LOG_INLINE_MAX = 1800000;   // 字符数；Safari 的上限约 250 万字符，要给其他数据留空间
+const LOG_TAIL = 1000;
+const Archive = {
+  get ok() { return typeof indexedDB !== 'undefined' && !!indexedDB; },
+  _db: null,
+  open() {
+    if (this._db) return this._db;
+    this._db = new Promise((res, rej) => {
+      const q = indexedDB.open('xingce', 1);
+      q.onupgradeneeded = () => q.result.createObjectStore('kv');
+      q.onsuccess = () => res(q.result);
+      q.onerror = () => rej(q.error);
+    });
+    this._db.catch(() => { this._db = null; });
+    return this._db;
+  },
+  async tx(mode, fn) {
+    const db = await this.open();
+    return new Promise((res, rej) => {
+      const t = db.transaction('kv', mode), out = {};
+      fn(t.objectStore('kv'), out);
+      t.oncomplete = () => res(out.v);
+      t.onerror = t.onabort = () => rej(t.error || new Error('IndexedDB 写入失败'));
+    });
+  },
+  get(k) { return this.tx('readonly', (s, o) => { const q = s.get(k); q.onsuccess = () => { o.v = q.result; }; }); },
+  // 与已存的合并后再写，避免两个标签页互相覆盖
+  mergeLog(k, arr) {
+    return this.tx('readwrite', s => {
+      const q = s.get(k);
+      q.onsuccess = () => s.put(Array.isArray(q.result) ? mergeLogs(arr, q.result) : arr, k);
+    });
+  },
+  del(k) { return this.tx('readwrite', s => { s.delete(k); }); },
+};
+const LogBook = {
+  cache: null,      // { ns, raw, arr }
+  putting: null,
+  pending: false,
+  raw() { try { return localStorage.getItem(LS.key('log')); } catch (e) { return null; } },
+  over() { return !!LS.get('logOver', 0); },
+  read() {
+    const ns = NS.cur, raw = this.raw(), c = this.cache;
+    if (c && c.ns === ns && c.raw === raw) return c.arr;
+    let arr = [];
+    try { arr = raw ? JSON.parse(raw) : []; } catch (e) {}
+    if (!Array.isArray(arr)) arr = [];
+    if (c && c.ns === ns && this.over()) arr = mergeLogs(c.arr, arr);
+    this.cache = { ns, raw, arr };
+    return arr;
+  },
+  write(arr) {
+    const ns = NS.cur;
+    let saved = false;
+    if (this.over()) saved = LS.setText('log', JSON.stringify(arr.slice(-LOG_TAIL)));
+    else {
+      const text = JSON.stringify(arr);
+      try { localStorage.setItem(LS.key('log'), text); saved = true; } catch (e) {}
+      if (saved && text.length <= LOG_INLINE_MAX) { this.cache = { ns, raw: text, arr }; return true; }
+    }
+    this.cache = { ns, raw: this.raw(), arr };   // 没写进 localStorage 的也先留在内存里
+    if (!Archive.ok) { if (!saved) warnStorage(); return saved; }
+    this.archive();
+    return true;
+  },
+  archive() {
+    if (this.putting) { this.pending = true; return this.putting; }
+    const ns = NS.cur, c = this.cache;
+    if (!c || c.ns !== ns) return Promise.resolve();
+    this.putting = Archive.mergeLog('log' + ns, c.arr).then(() => {
+      if (NS.cur !== ns || !this.cache || this.cache.ns !== ns) return;
+      const full = this.cache.arr, tail = JSON.stringify(full.slice(-LOG_TAIL));
+      // 先立标记再截短：中途被杀掉也不会把尾巴当成全部
+      if (LS.set('logOver', 1) && LS.setText('log', tail)) this.cache = { ns, raw: tail, arr: full };
+    }).catch(e => { console.warn('日志归档失败', e); warnStorage(); }).then(() => {
+      this.putting = null;
+      if (this.pending) { this.pending = false; return this.archive(); }
+    });
+    return this.putting;
+  },
+  async load() {
+    if (!Archive.ok || !this.over()) return;
+    const ns = NS.cur;
+    try {
+      const old = await Archive.get('log' + ns);
+      if (NS.cur !== ns || !Array.isArray(old)) return;
+      const arr = mergeLogs(this.read(), old);
+      this.cache = { ns, raw: this.raw(), arr };
+    } catch (e) { console.warn('读取日志归档失败', e); }
+  },
+  clear(ns = NS.cur) {
+    LS.delRaw(ns, 'log'); LS.delRaw(ns, 'logOver');
+    if (this.cache && this.cache.ns === ns) this.cache = null;
+    if (Archive.ok) Archive.del('log' + ns).catch(() => {});
+  },
+};
+
 // 首次登录时，把登录前攒在本机的记录迁移到该账号名下（仅当账号里还没有数据）
 function migrateGuestToUser(name) {
   const ns = '.u' + name;
-  for (const k of ['wrong', 'star', 'log', 'paper', 'paperHistory', 'drillHistory', 'prefs', 'lastPaper', 'deleted']) {
+  for (const k of ['wrong', 'star', 'paper', 'paperHistory', 'drillHistory', 'prefs', 'lastPaper', 'deleted']) {
     const g = LS.getRaw('', k);
     if (g == null) continue;
     const cur = LS.getRaw(ns, k);
@@ -82,6 +220,17 @@ function migrateGuestToUser(name) {
     if (!empty) continue;
     try { localStorage.setItem('xc' + ns + '.' + k, JSON.stringify(g)); } catch (e) {}
     LS.delRaw('', k);
+  }
+}
+// 日志可能已转存 IndexedDB，不能直接搬 localStorage 里的那一段
+async function enterUser(name) {
+  const guest = NS.cur === '' ? Store.log() : [];
+  migrateGuestToUser(name);
+  setNs(name);
+  await LogBook.load();
+  if (guest.length && !Store.log().length && Store.setLog(guest)) {
+    while (LogBook.putting) await LogBook.putting;
+    if (Store.log().length >= guest.length) LogBook.clear('');
   }
 }
 function buildLogEntry(q, loc, pick, ok, sec, mode, pid, ts = Date.now()) {
@@ -110,7 +259,8 @@ function buildLogEntry(q, loc, pick, ok, sec, mode, pid, ts = Date.now()) {
 const Store = {
   wrong: () => LS.get('wrong', {}),
   star: () => LS.get('star', {}),
-  log: () => LS.get('log', []),
+  log: () => LogBook.read(),
+  setLog: arr => LogBook.write(arr),
   paperP: () => LS.get('paper', {}),
   paperHistory: () => {
     const h = LS.get('paperHistory', []);
@@ -153,9 +303,10 @@ const Store = {
       LS.set('deleted', d);
     }
   },
-  addLog(rec) {
-    const l = Store.log(); l.push(rec);
-    LS.set('log', l.length > 30000 ? l.slice(-30000) : l);
+  addLog(rec) { Store.addLogs([rec]); },
+  addLogs(recs) {
+    if (!recs.length) return;
+    Store.setLog([...Store.log(), ...recs].slice(-LOG_CAP));
     Sync.touch();
   },
   addPaperHistory(entry) {
@@ -239,7 +390,7 @@ const Auth = {
       this.server = true;
       this.user = (d && d.user) || null;
       setNs(this.user ? this.user.name : '');
-      if (this.user) await Sync.afterLogin(true);
+      if (this.user) { await LogBook.load(); await Sync.afterLogin(true); }
     } catch (e) { this.server = false; setNs(''); }
   },
 
@@ -258,8 +409,7 @@ const Auth = {
     const r = await this.post('api/auth/login', { username, password });
     if (!r.ok) return { ok: false, error: r.data.error || '登录失败，请重试' };
     this.user = r.data.user;
-    migrateGuestToUser(this.user.name);
-    setNs(this.user.name);
+    await enterUser(this.user.name);
     await Sync.afterLogin(false);
     return { ok: true };
   },
@@ -268,8 +418,7 @@ const Auth = {
     const r = await this.post('api/auth/register', { username, password });
     if (!r.ok) return { ok: false, error: r.data.error || '注册失败，请重试' };
     this.user = r.data.user;
-    migrateGuestToUser(this.user.name);
-    setNs(this.user.name);
+    await enterUser(this.user.name);
     await Sync.afterLogin(false);
     return { ok: true };
   },
@@ -338,7 +487,7 @@ const Sync = {
       const nw = mergeMap(lw, remote.wrong);
       const ns = mergeMap(ls, remote.star);
       const nl = mergeLogs(ll, remote.log);
-      LS.set('wrong', nw); LS.set('star', ns); LS.set('log', nl);
+      LS.set('wrong', nw); LS.set('star', ns); Store.setLog(nl);
     }
     await this.push();
     syncNav();
@@ -431,7 +580,7 @@ function mergeLogs(local, remote) {
     out.push(r);
   }
   out.sort((a, b) => (a.t ?? a.ts ?? 0) - (b.t ?? b.ts ?? 0));
-  const cap = Math.max(30000, rArr.length);
+  const cap = Math.max(LOG_CAP, rArr.length);
   return out.length > cap ? out.slice(-cap) : out;
 }
 
@@ -992,7 +1141,7 @@ const GhSync = {
   applySnapshotToLocal(snap) {
     LS.set('wrong', snap.wrong || {});
     LS.set('star', snap.star || {});
-    LS.set('log', Array.isArray(snap.log) ? snap.log : []);
+    Store.setLog(Array.isArray(snap.log) ? snap.log : []);
     LS.set('paper', snap.paper || {});
     LS.set('paperHistory', Array.isArray(snap.paperHistory) ? snap.paperHistory : []);
     LS.set('drillHistory', Array.isArray(snap.drillHistory) ? snap.drillHistory : []);
@@ -1277,14 +1426,16 @@ const Scratchpad = {
   barPos: null,             // { left, top }
 
   // 当前挂载上下文
-  host: null,
+  // 一题最多两层：q = 题目区，mat = 材料区（同组题共用一份材料笔迹）
+  layers: {},
+  curLayer: null,
+  seq: 0,
+  host: null,               // 以下四项始终指向题目层
   bgEl: null,
   canvas: null,
   ctx: null,
   barEl: null,
   qid: null,
-  dpr: 1,
-  ro: null,
   activePointerId: null,
   drawingStroke: null,
   erasedInGesture: false,
@@ -1301,104 +1452,114 @@ const Scratchpad = {
   },
 
   pushHistory(rec) {
-    rec.history.push(rec.strokes.map(s => ({
-      color: s.color,
-      width: s.width,
-      isPen: s.isPen,
-      points: s.points.map(p => ({ x: p.x, y: p.y, p: p.p })),
-    })));
-    if (rec.history.length > this.MAX_HISTORY) rec.history.shift();
+    rec.history.push(rec.strokes.map(s => ({ ...s, points: s.points.map(p => ({ x: p.x, y: p.y, p: p.p })) })));
+    (rec.at = rec.at || []).push(++this.seq);
+    if (rec.history.length > this.MAX_HISTORY) { rec.history.shift(); rec.at.shift(); }
   },
+
+  layerList() { return Object.values(this.layers); },
 
   mount(host, qid) {
     if (!host || qid == null) return;
-    this.unmountHost();
-    this.host = host;
-    this.qid = String(qid);
-    host.classList.add('sp-host');
-
-    const bg = document.createElement('div');
-    bg.className = 'sp-bg';
-    const canvas = document.createElement('canvas');
-    canvas.className = 'sp-canvas';
-    host.appendChild(bg);
-    host.appendChild(canvas);
-
-    this.bgEl = bg;
-    this.canvas = canvas;
-    this.ctx = canvas.getContext('2d');
-
-    this._bound = {
-      hostDown: e => this.onPointerDown(e),
-      winMove: e => this.onPointerMove(e),
-      winUp: e => this.onPointerUp(e),
-      winResize: () => this.syncCanvasSize(),
-      stylusTouch: e => {
-        if (this.hidden) return;
-        const touches = e.touches || e.changedTouches;
-        if (!touches) return;
-        for (let i = 0; i < touches.length; i++) {
-          if (touches[i] && touches[i].touchType === 'stylus') {
-            e.preventDefault();
-            return;
-          }
-        }
-      },
-      hostClick: e => {
-        if (this._suppressClickUntil && Date.now() < this._suppressClickUntil) {
-          e.preventDefault();
-          e.stopPropagation();
-        }
-      },
-    };
-    host.addEventListener('pointerdown', this._bound.hostDown, true);
-    host.addEventListener('touchstart', this._bound.stylusTouch, { passive: false });
-    host.addEventListener('touchmove', this._bound.stylusTouch, { passive: false });
-    host.addEventListener('click', this._bound.hostClick, true);
-    window.addEventListener('pointermove', this._bound.winMove, { passive: false });
-    window.addEventListener('pointerup', this._bound.winUp);
-    window.addEventListener('pointercancel', this._bound.winUp);
-    window.addEventListener('resize', this._bound.winResize);
-
-    if (typeof ResizeObserver !== 'undefined') {
-      this.ro = new ResizeObserver(() => this.syncCanvasSize());
-      this.ro.observe(host);
-    }
-
+    this.dropLayer('q');
+    this.addLayer('q', host, String(qid));
     this.ensureBar();
     this.applyLayerState();
     this.syncCanvasSize();
     this.renderBar();
   },
 
-  unmountHost() {
-    this.activePointerId = null;
-    this.drawingStroke = null;
-    this.erasedInGesture = false;
-    if (this.ro) { try { this.ro.disconnect(); } catch (e) {} this.ro = null; }
-    if (this._bound) {
-      if (this.host) {
-        this.host.removeEventListener('pointerdown', this._bound.hostDown, true);
-        this.host.removeEventListener('touchstart', this._bound.stylusTouch);
-        this.host.removeEventListener('touchmove', this._bound.stylusTouch);
-        this.host.removeEventListener('click', this._bound.hostClick, true);
+  // 材料层：换题但材料没换时原样保留
+  mountMat(host, key) {
+    const cur = this.layers.mat;
+    if (cur && cur.host === host && cur.key === key) return;
+    this.dropLayer('mat');
+    if (!host) return;
+    this.addLayer('mat', host, key);
+    this.applyLayerState();
+    this.syncCanvasSize();
+    this.renderBar();
+  },
+
+  addLayer(name, host, key) {
+    host.classList.add('sp-host');
+    const bg = document.createElement('div');
+    bg.className = 'sp-bg';
+    const canvas = document.createElement('canvas');
+    canvas.className = 'sp-canvas';
+    host.appendChild(bg);
+    host.appendChild(canvas);
+    const L = { name, host, key, bg, canvas, ctx: canvas.getContext('2d'), dpr: 1, ro: null };
+    L.down = e => this.onPointerDown(e, L);
+    L.stylus = e => {
+      if (this.hidden) return;
+      const touches = e.touches || e.changedTouches;
+      if (!touches) return;
+      for (let i = 0; i < touches.length; i++) {
+        if (touches[i] && touches[i].touchType === 'stylus') { e.preventDefault(); return; }
       }
+    };
+    L.click = e => {
+      // 正在用笔书写时，手掌带出的点击一律不算
+      if (this.activePointerId != null || (this._suppressClickUntil && Date.now() < this._suppressClickUntil)) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+    host.addEventListener('pointerdown', L.down, true);
+    host.addEventListener('touchstart', L.stylus, { passive: false });
+    host.addEventListener('touchmove', L.stylus, { passive: false });
+    host.addEventListener('click', L.click, true);
+    if (typeof ResizeObserver !== 'undefined') {
+      L.ro = new ResizeObserver(() => this.syncCanvasSize());
+      L.ro.observe(host);
+    }
+    this.layers[name] = L;
+    if (name === 'q') { this.host = host; this.bgEl = bg; this.canvas = canvas; this.ctx = L.ctx; this.qid = key; }
+    if (!this._bound) {
+      this._bound = {
+        winMove: e => this.onPointerMove(e),
+        winUp: e => this.onPointerUp(e),
+        winResize: () => this.syncCanvasSize(),
+      };
+      window.addEventListener('pointermove', this._bound.winMove, { passive: false });
+      window.addEventListener('pointerup', this._bound.winUp);
+      window.addEventListener('pointercancel', this._bound.winUp);
+      window.addEventListener('resize', this._bound.winResize);
+    }
+  },
+
+  dropLayer(name) {
+    const L = this.layers[name];
+    if (!L) return;
+    if (this.curLayer === L) {
+      this.activePointerId = null;
+      this.drawingStroke = null;
+      this.erasedInGesture = false;
+      this.curLayer = null;
+    }
+    if (L.ro) { try { L.ro.disconnect(); } catch (e) {} }
+    L.host.removeEventListener('pointerdown', L.down, true);
+    L.host.removeEventListener('touchstart', L.stylus);
+    L.host.removeEventListener('touchmove', L.stylus);
+    L.host.removeEventListener('click', L.click, true);
+    L.host.classList.remove('sp-host', 'sp-paper-translucent', 'sp-paper-white', 'sp-drawing');
+    for (const el of [L.bg, L.canvas]) if (el.parentNode) el.parentNode.removeChild(el);
+    delete this.layers[name];
+    if (name === 'q') { this.host = this.bgEl = this.canvas = this.ctx = this.qid = null; }
+  },
+
+  unmountHost() {
+    this.dropLayer('q');
+    this.dropLayer('mat');
+    this.activePointerId = null;
+    if (this._bound) {
       window.removeEventListener('pointermove', this._bound.winMove);
       window.removeEventListener('pointerup', this._bound.winUp);
       window.removeEventListener('pointercancel', this._bound.winUp);
       window.removeEventListener('resize', this._bound.winResize);
       this._bound = null;
     }
-    if (this.host) {
-      this.host.classList.remove('sp-host', 'sp-paper-translucent', 'sp-paper-white', 'sp-drawing');
-    }
-    if (this.bgEl && this.bgEl.parentNode) this.bgEl.parentNode.removeChild(this.bgEl);
-    if (this.canvas && this.canvas.parentNode) this.canvas.parentNode.removeChild(this.canvas);
-    this.host = null;
-    this.bgEl = null;
-    this.canvas = null;
-    this.ctx = null;
-    this.qid = null;
   },
 
   unmount() {
@@ -1408,35 +1569,111 @@ const Scratchpad = {
   },
 
   applyLayerState() {
-    if (!this.host || !this.bgEl || !this.canvas) return;
-    this.bgEl.dataset.paper = this.paperMode;
-    this.bgEl.classList.toggle('sp-hidden', this.hidden);
-    this.canvas.classList.toggle('sp-hidden', this.hidden);
-    this.host.classList.toggle('sp-paper-translucent', !this.hidden && this.paperMode === 'translucent');
-    this.host.classList.toggle('sp-paper-white', !this.hidden && this.paperMode === 'white');
     const allDrawing = !this.hidden && this.inputMode === 'all' && this.drawActive;
-    this.canvas.classList.toggle('sp-active', allDrawing);
-    this.canvas.classList.toggle('sp-eraser', allDrawing && this.tool === 'eraser');
+    for (const L of this.layerList()) {
+      L.bg.dataset.paper = this.paperMode;
+      L.bg.classList.toggle('sp-hidden', this.hidden);
+      L.canvas.classList.toggle('sp-hidden', this.hidden);
+      L.host.classList.toggle('sp-paper-translucent', !this.hidden && this.paperMode === 'translucent');
+      L.host.classList.toggle('sp-paper-white', !this.hidden && this.paperMode === 'white');
+      L.canvas.classList.toggle('sp-active', allDrawing);
+      L.canvas.classList.toggle('sp-eraser', allDrawing && this.tool === 'eraser');
+    }
+  },
+
+  /* 笔迹跟着文字走：落笔时记下离得最近的那个字，排版变化（转屏、拖分屏、出解析）后
+     按这个字的新位置整体平移，而不是停在原来的像素上。 */
+  charRect(node, off) {
+    const len = (node.data || '').length;
+    if (!len) return null;
+    const g = document.createRange(), i = Math.min(off, len - 1);
+    g.setStart(node, i); g.setEnd(node, i + 1);
+    return g.getClientRects()[0] || null;
+  },
+  makeAnchor(L, pt) {
+    if (!document.createRange || !L.host.querySelectorAll) return null;
+    const hr = L.host.getBoundingClientRect();
+    const cx = hr.left + pt.x, cy = hr.top + pt.y;
+    let block = null, best = Infinity;
+    for (const el of L.host.querySelectorAll('[data-sp]')) {
+      const b = el.getBoundingClientRect();
+      const d = Math.hypot(Math.max(b.left - cx, 0, cx - b.right), Math.max(b.top - cy, 0, cy - b.bottom));
+      if (d < best) { best = d; block = el; }
+    }
+    if (!block) return null;
+    const a = { b: block.dataset.sp, path: null, off: 0 };
+    let near = null; best = Infinity;
+    const walk = document.createTreeWalker(block, 4);
+    for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+      const len = n.data.length;
+      if (!n.data.trim()) continue;
+      const g = document.createRange(); g.selectNodeContents(n);
+      const box = g.getBoundingClientRect();
+      if (Math.max(box.top - cy, 0, cy - box.bottom) > best) continue;
+      for (let i = 0; i < len; i++) {
+        const c = this.charRect(n, i);
+        if (!c) continue;
+        const d = Math.hypot(Math.max(c.left - cx, 0, cx - c.right), 3 * Math.max(c.top - cy, 0, cy - c.bottom));
+        if (d < best) { best = d; near = n; a.off = i; }
+      }
+    }
+    if (near) {
+      a.path = [];
+      for (let n = near; n !== block; n = n.parentNode) a.path.unshift([...n.parentNode.childNodes].indexOf(n));
+    }
+    const pos = this.anchorPos(L, a);
+    return pos ? { ...a, x: pos.x, y: pos.y } : null;
+  },
+  anchorPos(L, a) {
+    const block = [...L.host.querySelectorAll('[data-sp]')].find(el => el.dataset.sp === a.b);
+    if (!block) return null;
+    const hr = L.host.getBoundingClientRect();
+    let r = null;
+    if (a.path) {
+      let n = block;
+      for (const i of a.path) n = n && n.childNodes[i];
+      if (n && n.nodeType === 3) r = this.charRect(n, a.off);
+    }
+    r = r || block.getBoundingClientRect();
+    return { x: r.left - hr.left, y: r.top - hr.top };
+  },
+  placeStrokes(L) {
+    const w = L.host.getBoundingClientRect().width;
+    for (const s of this.getRecord(L.key).strokes) {
+      if (!s.a) continue;
+      const pos = this.anchorPos(L, s.a);
+      if (!pos) continue;
+      let ox = pos.x - s.a.x;
+      const oy = pos.y - s.a.y;
+      if (ox || oy) {            // 平移后别跑出可见范围
+        const xs = s.points.map(p => p.x), lo = Math.min(...xs), hi = Math.max(...xs);
+        if (hi + ox > w) ox = w - hi;
+        if (lo + ox < 0) ox = -lo;
+      }
+      s.o = { x: ox, y: oy };
+    }
   },
 
   syncCanvasSize() {
-    if (!this.host || !this.canvas || !this.ctx) return;
-    const rect = this.host.getBoundingClientRect();
-    const w = Math.max(1, Math.round(rect.width || this.host.clientWidth || 1));
-    const h = Math.max(1, Math.round(rect.height || this.host.clientHeight || 1));
-    const dpr = Math.min(window.devicePixelRatio || 1, 3);
-    const pw = Math.round(w * dpr);
-    const ph = Math.round(h * dpr);
-    if (this.canvas.width !== pw || this.canvas.height !== ph || this.dpr !== dpr) {
-      this.dpr = dpr;
-      this.canvas.width = pw;
-      this.canvas.height = ph;
+    for (const L of this.layerList()) {
+      const rect = L.host.getBoundingClientRect();
+      const w = Math.max(1, Math.round(rect.width || L.host.clientWidth || 1));
+      const h = Math.max(1, Math.round(rect.height || L.host.clientHeight || 1));
+      // iOS 单张画布有像素上限，超长解析时降低清晰度，保证还能画
+      const dpr = Math.min(window.devicePixelRatio || 1, 3, Math.sqrt(16000000 / (w * h)));
+      const pw = Math.round(w * dpr), ph = Math.round(h * dpr);
+      if (L.canvas.width !== pw || L.canvas.height !== ph || L.dpr !== dpr) {
+        L.dpr = dpr;
+        L.canvas.width = pw;
+        L.canvas.height = ph;
+      }
+      this.placeStrokes(L);
+      this.redraw(L);
     }
-    this.redraw();
   },
 
   canDrawEvent(e) {
-    if (this.hidden || !this.host || !this.canvas) return false;
+    if (this.hidden || !this.host) return false;
     if (e.button != null && e.button !== 0 && e.pointerType === 'mouse') return false;
     if (this.inputMode === 'pen') {
       return e.pointerType === 'pen';
@@ -1444,8 +1681,8 @@ const Scratchpad = {
     return this.drawActive;
   },
 
-  pointFromEvent(e) {
-    const rect = this.host.getBoundingClientRect();
+  pointFromEvent(e, L) {
+    const rect = L.host.getBoundingClientRect();
     const rawP = typeof e.pressure === 'number' && e.pressure > 0 ? e.pressure : 0.5;
     return {
       x: e.clientX - rect.left,
@@ -1454,21 +1691,22 @@ const Scratchpad = {
     };
   },
 
-  onPointerDown(e) {
-    if (!this.canDrawEvent(e)) return;
+  onPointerDown(e, L = this.layers.q) {
+    if (!L || !this.canDrawEvent(e)) return;
     if (this.activePointerId != null) return;
     e.preventDefault();
     e.stopPropagation();
     this.activePointerId = e.pointerId != null ? e.pointerId : 1;
-    this.host.classList.add('sp-drawing');
+    this.curLayer = L;
+    L.host.classList.add('sp-drawing');
     if (e.pointerType === 'pen') this._suppressClickUntil = Date.now() + 400;
     try {
-      if (this.canvas.setPointerCapture && e.pointerId != null) {
-        this.canvas.setPointerCapture(e.pointerId);
+      if (L.canvas.setPointerCapture && e.pointerId != null) {
+        L.canvas.setPointerCapture(e.pointerId);
       }
     } catch (err) {}
 
-    const pt = this.pointFromEvent(e);
+    const pt = this.pointFromEvent(e, this.curLayer);
     if (this.tool === 'eraser') {
       this.erasedInGesture = false;
       this.eraseAt(pt);
@@ -1481,7 +1719,7 @@ const Scratchpad = {
       isPen: e.pointerType === 'pen',
       points: [pt],
     };
-    this.redraw();
+    this.redraw(L);
   },
 
   onPointerMove(e) {
@@ -1489,7 +1727,7 @@ const Scratchpad = {
     const pid = e.pointerId != null ? e.pointerId : 1;
     if (pid !== this.activePointerId) return;
     e.preventDefault();
-    const pt = this.pointFromEvent(e);
+    const pt = this.pointFromEvent(e, this.curLayer);
     if (this.tool === 'eraser') {
       this.eraseAt(pt);
       return;
@@ -1500,7 +1738,7 @@ const Scratchpad = {
     const dx = pt.x - last.x, dy = pt.y - last.y;
     if (dx * dx + dy * dy < 1.5) return;
     pts.push(pt);
-    this.redraw();
+    this.redraw(this.curLayer);
   },
 
   onPointerUp(e) {
@@ -1508,20 +1746,24 @@ const Scratchpad = {
     const pid = e.pointerId != null ? e.pointerId : 1;
     if (pid !== this.activePointerId) return;
     this.activePointerId = null;
-    if (this.host) this.host.classList.remove('sp-drawing');
+    const L = this.curLayer;
+    this.curLayer = null;
+    if (!L) return;
+    L.host.classList.remove('sp-drawing');
     if (e.pointerType === 'pen') this._suppressClickUntil = Date.now() + 260;
     try {
-      if (this.canvas && this.canvas.releasePointerCapture && e.pointerId != null) {
-        this.canvas.releasePointerCapture(e.pointerId);
+      if (L.canvas.releasePointerCapture && e.pointerId != null) {
+        L.canvas.releasePointerCapture(e.pointerId);
       }
     } catch (err) {}
 
-    if (this.drawingStroke && this.qid != null) {
-      const rec = this.getRecord(this.qid);
+    if (this.drawingStroke) {
+      const rec = this.getRecord(L.key), stroke = this.drawingStroke;
       this.pushHistory(rec);
-      rec.strokes.push(this.drawingStroke);
+      try { stroke.a = this.makeAnchor(L, stroke.points[0]); } catch (err) {}
+      rec.strokes.push(stroke);
       this.drawingStroke = null;
-      this.redraw();
+      this.redraw(L);
       this.renderBar();
     } else if (this.erasedInGesture) {
       this.erasedInGesture = false;
@@ -1540,14 +1782,16 @@ const Scratchpad = {
     return Math.hypot(pt.x - (a.x + t * vx), pt.y - (a.y + t * vy));
   },
 
-  eraseAt(pt) {
-    if (this.qid == null) return;
-    const rec = this.getRecord(this.qid);
+  eraseAt(p0) {
+    const L = this.curLayer;
+    if (!L) return;
+    const rec = this.getRecord(L.key);
     const radius = 16;
     const hitIdx = [];
     rec.strokes.forEach((s, idx) => {
       const pts = s.points || [];
       if (!pts.length) return;
+      const pt = s.o ? { x: p0.x - s.o.x, y: p0.y - s.o.y } : p0;
       if (pts.length === 1) {
         if (Math.hypot(pt.x - pts[0].x, pt.y - pts[0].y) <= radius + (s.width || 2)) hitIdx.push(idx);
         return;
@@ -1566,7 +1810,7 @@ const Scratchpad = {
     }
     const hitSet = new Set(hitIdx);
     rec.strokes = rec.strokes.filter((_, idx) => !hitSet.has(idx));
-    this.redraw();
+    this.redraw(L);
   },
 
   strokeWidthAt(stroke, p) {
@@ -1620,34 +1864,40 @@ const Scratchpad = {
     }
   },
 
-  redraw() {
-    if (!this.ctx || !this.canvas) return;
-    const ctx = this.ctx;
+  redraw(L) {
+    const { ctx, canvas, dpr } = L;
+    if (!ctx) return;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
-    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-    if (this.qid == null) return;
-    const rec = this.getRecord(this.qid);
-    for (const s of rec.strokes) this.drawStroke(ctx, s);
-    if (this.drawingStroke) this.drawStroke(ctx, this.drawingStroke);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    for (const s of this.getRecord(L.key).strokes) {
+      const o = s.o || { x: 0, y: 0 };
+      ctx.setTransform(dpr, 0, 0, dpr, o.x * dpr, o.y * dpr);
+      this.drawStroke(ctx, s);
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    if (this.drawingStroke && this.curLayer === L) this.drawStroke(ctx, this.drawingStroke);
   },
 
+  // 两层共用一个撤销键：撤掉最近的那一步
   undo() {
-    if (this.qid == null) return;
-    const rec = this.getRecord(this.qid);
-    if (!rec.history.length) return;
+    const last = r => (r.at && r.at.length ? r.at[r.at.length - 1] : 0);
+    const recs = this.layerList().map(L => this.getRecord(L.key)).filter(r => r.history.length);
+    if (!recs.length) return;
+    const rec = recs.reduce((a, b) => (last(b) > last(a) ? b : a));
     rec.strokes = rec.history.pop();
-    this.redraw();
+    rec.at.pop();
+    this.syncCanvasSize();
     this.renderBar();
   },
 
   clearCurrent() {
-    if (this.qid == null) return;
-    const rec = this.getRecord(this.qid);
-    if (!rec.strokes.length) return;
-    this.pushHistory(rec);
-    rec.strokes = [];
-    this.redraw();
+    for (const L of this.layerList()) {
+      const rec = this.getRecord(L.key);
+      if (!rec.strokes.length) continue;
+      this.pushHistory(rec);
+      rec.strokes = [];
+      this.redraw(L);
+    }
     this.renderBar();
   },
 
@@ -1719,9 +1969,9 @@ const Scratchpad = {
 
   renderBar() {
     if (!this.barEl) return;
-    const rec = this.qid != null ? this.getRecord(this.qid) : { strokes: [], history: [] };
-    const hasStrokes = rec.strokes.length > 0;
-    const canUndo = rec.history.length > 0;
+    const recs = this.layerList().map(L => this.getRecord(L.key));
+    const hasStrokes = recs.some(x => x.strokes.length > 0);
+    const canUndo = recs.some(x => x.history.length > 0);
     const hasActiveState = hasStrokes || this.paperMode !== 'transparent' || (this.inputMode === 'all' && this.drawActive);
 
     if (!this.expanded) {
@@ -2110,7 +2360,7 @@ route(/^\/drill$/, async (v, m, q) => {
     m: q.get('m') || 'all',
     t: q.get('t') || 'all',
     k: q.get('k') || 'all',
-    y: savedDrill.y || 'all',
+    y: savedDrill.y && savedDrill.y !== 'all' ? Number(savedDrill.y) : 'all',
     r: savedDrill.r || 'all',
     n: Number(savedDrill.n) || 20,
     dedupe: savedDrill.dedupe !== undefined ? !!savedDrill.dedupe : true,
@@ -2181,7 +2431,7 @@ route(/^\/drill$/, async (v, m, q) => {
       </div></div>
       <div class="frow"><label>地区</label><div class="chips">
         ${chip('r', 'all', '不限', st.r === 'all')}
-        ${meta.regions.slice(0, 20).map(r => chip('r', r.r, esc(r.r), st.r === r.r)).join('')}
+        ${meta.regions.map(r => chip('r', r.r, esc(r.r), st.r === r.r)).join('')}
       </div></div>
       <div class="frow"><label>题量</label><div class="chips">
         ${[10, 20, 30, 50, 100].map(n => chip('n', n, n + ' 题', st.n === n)).join('')}
@@ -2216,7 +2466,7 @@ route(/^\/drill$/, async (v, m, q) => {
     if (g === 'm') { st.m = val; st.t = 'all'; st.k = 'all'; }
     else if (g === 't') { st.t = val; st.k = 'all'; }
     else if (g === 'k') st.k = val;
-    else if (g === 'y') st.y = val;
+    else if (g === 'y') st.y = val === 'all' ? 'all' : Number(val);   // 题目年份是数字
     else if (g === 'r') st.r = val;
     else if (g === 'n') st.n = +val;
     else if (g === 'dedupe') st.dedupe = !st.dedupe;
@@ -2260,8 +2510,8 @@ route(/^\/kp$/, async v => {
 
 /* ---------------- 错题本 / 收藏 ---------------- */
 route(/^\/wrong$/, async v => {
-  const w = Store.wrong();
-  const ids = Object.keys(w).sort((a, b) => w[b].t - w[a].t);
+  const items = await getSavedQs('wrong');
+  const ids = items.map(x => x.id), w = Store.wrong();
   v.innerHTML = `<h1 class="pg">错题本</h1>
   <p class="sub">做错的题自动进来，重做答对后自动移出。可点选错因标签方便 AI 复盘分析。当前 ${ids.length} 题。</p>
   <div class="row" style="margin-bottom:16px">
@@ -2280,7 +2530,7 @@ route(/^\/wrong$/, async v => {
   };
   if (!ids.length) { $('#list').innerHTML = '<div class="empty"><div class="big">○</div><p>还没有错题，去做几道题吧</p><a class="btn primary" href="#/drill">开始练习</a></div>'; return; }
 
-  const qs = await getQs(ids.map(id => w[id].loc));
+  const qs = items.map(x => x.q);
   $('#list').innerHTML = `<div class="rows">${qs.map((q, i) => {
     const rec = w[ids[i]] || {};
     return `<div class="qrow">
@@ -2323,11 +2573,11 @@ route(/^\/wrong$/, async v => {
 });
 
 route(/^\/star$/, async v => {
-  const s = Store.star();
-  const ids = Object.keys(s).sort((a, b) => s[b].t - s[a].t);
+  const items = await getSavedQs('star');
+  const ids = items.map(x => x.id), s = Store.star();
   v.innerHTML = `<h1 class="pg">收藏</h1><p class="sub">共 ${ids.length} 题。做题时点「收藏」即可加入。</p><div id="list"></div>`;
   if (!ids.length) { $('#list').innerHTML = '<div class="empty"><div class="big">○</div><p>还没有收藏的题</p></div>'; return; }
-  const qs = await getQs(ids.map(id => s[id].loc));
+  const qs = items.map(x => x.q);
   $('#list').innerHTML = `<div class="rows">${qs.map((q, i) => `<div class="qrow">
     <div class="idx">${i + 1}</div><div class="txt">${q.s.replace(/\n/g, ' ')}</div>
     <div class="r"><span class="tag">${MNAME[q.m]} · ${esc(q.t)}</span>
@@ -2821,7 +3071,7 @@ route(/^\/stats$/, async v => {
   });
 
   v.innerHTML = `<h1 class="pg">学习统计</h1>
-  <p class="sub">数据全部保存在本机浏览器，不上传任何地方。</p>
+  <p class="sub">数据保存在本机浏览器；配置云同步后，只会同步到你自己的 GitHub 私有库。</p>
   <div class="statgrid">
     <div class="statbox"><span>累计作答</span><b>${fmt(lg.length)}</b></div>
     <div class="statbox"><span>总正确率</span><b>${lg.length ? pct(ok, lg.length) + '%' : '—'}</b></div>
@@ -2852,7 +3102,8 @@ route(/^\/stats$/, async v => {
   };
   $('#reset').onclick = () => {
     if (!confirm('将清空本机作答记录、错题本、收藏，确定？（不会删除 GitHub 云端历史）')) return;
-    ['wrong', 'star', 'log', 'paper', 'paperHistory', 'drillHistory', 'prefs', 'lastPaper', 'deleted'].forEach(k => localStorage.removeItem(LS.key(k)));
+    LogBook.clear();
+    ['wrong', 'star', 'paper', 'paperHistory', 'drillHistory', 'prefs', 'lastPaper', 'deleted'].forEach(k => LS.del(k));
     Sync.touch();
     nav();
   };
@@ -2915,9 +3166,23 @@ route(/^\/run$/, async v => {
     judgeAll(); savePaperProgress(); draw();
   };
 
-  let curQ = null;
+  let curQ = null, drawSeq = 0;
   async function draw() {
-    const i = RUN.idx, loc = RUN.locs[i], q = await getQ(loc);
+    const seq = ++drawSeq, run = RUN, i = run.idx, loc = run.locs[i];
+    let q;
+    curQ = null;                      // 新题到位前，旧题不能再作答
+    $('#qbox').classList.add('loading');
+    try { q = await getQ(loc); await getMat(q); }
+    catch (e) {
+      if (seq !== drawSeq || RUN !== run) return;
+      $('#qbox').innerHTML = `<div class="empty"><p>第 ${i + 1} 题加载失败，请检查网络</p><button class="btn primary" id="retry">重试</button></div>`;
+      $('#qbox').classList.remove('loading');
+      $('#retry').onclick = () => draw();
+      drawSheet();
+      return;
+    }
+    if (seq !== drawSeq || RUN !== run) return;
+    $('#qbox').classList.remove('loading');
     curQ = q;
     const sel = RUN.ans[i] || '';
     const judged = !!RUN.judged[i];
@@ -2935,8 +3200,8 @@ route(/^\/run$/, async v => {
         <span class="spacer"></span>
         <button class="btn sm ghost" id="star">${Store.star()[q.id] ? '★ 已收藏' : '☆ 收藏'}</button>
       </div>
-      ${mat ? `<details class="mat" ${q.m === '06' ? 'open' : ''}><summary>材料（点击展开／收起）</summary><div class="mbody">${mat}</div></details>` : ''}
-      <div class="stem">${q.s.replace(/\n/g, '<br>')}</div>
+      ${mat ? `<details class="mat" ${q.m === '06' ? 'open' : ''}><summary>材料（点击展开／收起）</summary><div class="mbody" data-sp="mat">${mat}</div></details>` : ''}
+      <div class="stem" data-sp="stem">${q.s.replace(/\n/g, '<br>')}</div>
       <div class="opts" id="opts">
         ${q.o.map((o, k) => {
           const L = q.L[k] || LETTERS[k];
@@ -2948,7 +3213,7 @@ route(/^\/run$/, async v => {
           } else if (sel.includes(L)) cls += ' sel';
           const mark = judged ? (q.a.includes(L) ? '正确答案' : (sel.includes(L) ? '你选的' : '')) : '';
           const plain = !o || o.replace(/<[^>]+>/g, '').trim() === L;
-          return `<button class="${cls}" data-l="${L}"><span class="k">${L}</span><span class="v">${plain ? '<i class="muted">（见图）</i>' : o}</span>${mark ? `<span class="mark">${mark}</span>` : ''}</button>`;
+          return `<button class="${cls}" data-l="${L}" data-sp="opt-${L}"><span class="k">${L}</span><span class="v">${plain ? '<i class="muted">（见图）</i>' : o}</span>${mark ? `<span class="mark">${mark}</span>` : ''}</button>`;
         }).join('')}
       </div>
       ${multi && !judged ? `<div class="row" style="margin-top:14px"><button class="btn primary" id="ok">确认答案（${sel || '未选'}）</button><span class="muted" style="font-size:12px">多选题：选完点确认</span></div>` : ''}
@@ -3009,7 +3274,7 @@ route(/^\/run$/, async v => {
       <div class="eh"><b>${right ? '✓ 回答正确' : (sel ? '✗ 回答错误' : '○ 未作答')}</b>
         <span class="ans">正确答案 <b class="${right ? '' : 'no'}">${q.a}</b>${sel && !right ? ` · 你的答案 <b class="no">${sel}</b>` : ''}</span></div>
       ${reasonHtml}
-      <div class="body">${q.e ? q.e.replace(/\n/g, '<br>') : '<i class="muted">（本题无解析）</i>'}</div>
+      <div class="body" data-sp="exp">${q.e ? q.e.replace(/\n/g, '<br>') : '<i class="muted">（本题无解析）</i>'}</div>
     </div>`;
   };
 
@@ -3017,15 +3282,16 @@ route(/^\/run$/, async v => {
 
   function choose(L, multi) {
     const i = RUN.idx;
-    if (RUN.judged[i]) return;
+    if (!curQ || RUN.judged[i]) return;
     if (multi) {
       const cur = new Set((RUN.ans[i] || '').split('').filter(Boolean));
       cur.has(L) ? cur.delete(L) : cur.add(L);
       RUN.ans[i] = [...cur].sort().join('');
       saveRun(); draw();
     } else {
+      const q = curQ;
       RUN.ans[i] = L; saveRun(); draw();
-      if (instant) judge(i, curQ);
+      if (instant) judge(i, q);
       else if (isPaper) savePaperProgress();
     }
   }
@@ -3166,6 +3432,7 @@ route(/^\/run$/, async v => {
   document.onkeydown = e => {
     const tag = (e.target.tagName || '').toUpperCase();
     if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+    if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;   // 复制、浏览器快捷键不能当成作答
     const k = e.key.toUpperCase();
     if (k.length === 1 && LETTERS.includes(k)) {
       if (!curQ) return;
@@ -3203,9 +3470,19 @@ route(/^\/q\/(\d+)$/, async (v, m) => {
 
 /* ---------------- 启动 ---------------- */
 window.addEventListener('hashchange', nav);
+// 题库里有个别图片缺失：明确写出来，不留一个看不懂的破图标
+document.addEventListener('error', e => {
+  const el = e.target;
+  if (!el || el.tagName !== 'IMG' || !el.isConnected) return;
+  const tip = document.createElement('span');
+  tip.className = 'img-miss';
+  tip.textContent = '[图片加载失败]';
+  el.replaceWith(tip);
+}, true);
 async function boot() {
   loadRun();
   await Auth.init();
+  await LogBook.load();
   nav();
   D.meta(); D.papers();
   if (Auth.server === false) GhSync.silentStartupPull();

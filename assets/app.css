@@ -429,10 +429,10 @@ p.sub{color:var(--ink2);font-size:13.5px;margin:0 0 20px}
 }
 
 /* ---------- iPad 页面直接画布 + 白纸草稿 ---------- */
-.qcard.sp-host{position:relative}
-.qcard.sp-host.sp-paper-translucent{min-height:52vh}
-.qcard.sp-host.sp-paper-white{min-height:62vh}
-.qcard.sp-host.sp-drawing{user-select:none;-webkit-user-select:none}
+.sp-host{position:relative}
+.sp-host.sp-paper-translucent{min-height:52vh}
+.sp-host.sp-paper-white{min-height:62vh}
+.sp-host.sp-drawing{user-select:none;-webkit-user-select:none}
 .sp-bg{
   position:absolute;inset:0;border-radius:inherit;z-index:6;
   pointer-events:none;background:transparent;
@@ -515,3 +515,6 @@ p.sub{color:var(--ink2);font-size:13.5px;margin:0 0 20px}
   .sp-pill{padding:5px 6px;gap:4px;border-radius:14px}
   .sp-btn{height:27px;padding:0 7px;font-size:11.5px}
 }
+
+#qbox.loading{opacity:.45;pointer-events:none}
+.img-miss{font-size:12px;color:var(--warn);background:#fff4e5;border-radius:5px;padding:1px 6px}
