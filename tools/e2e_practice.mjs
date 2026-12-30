@@ -3,16 +3,18 @@
    运行：
      python3 -m http.server 8772                       # 仓库根目录
      PLAYWRIGHT_DIR=<装有 playwright 的目录> node tools/e2e_practice.mjs [关键字]
-   可选环境变量：BASE（默认 http://127.0.0.1:8772/）、CHROME（浏览器可执行文件） */
+   可选环境变量：BASE（默认 http://127.0.0.1:8772/）、CHROME（浏览器可执行文件）、
+   BROWSER=webkit（Safari 内核；其中依赖 Chromium 触摸接口的用例会跳过） */
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 
 const dir = process.env.PLAYWRIGHT_DIR || process.cwd();
-const { chromium } = createRequire(path.join(dir, 'x.js'))('playwright');
+const pw = createRequire(path.join(dir, 'x.js'))('playwright');
 const BASE = process.env.BASE || 'http://127.0.0.1:8772/';
 const only = process.argv[2] || '';
-const browser = await chromium.launch({ executablePath: process.env.CHROME || undefined });
+const ENGINE = process.env.BROWSER || 'chromium';
+const browser = await pw[ENGINE].launch({ executablePath: process.env.CHROME || undefined });
 
 const PHONE = { width: 390, height: 844 }, PAD_V = { width: 820, height: 1180 }, PAD_H = { width: 1180, height: 820 };
 let ghCalls = 0;
@@ -55,6 +57,7 @@ const matLocs = (p, n = 5) => run(p, `(async()=>{const P=(await D.papers()).pape
 let passed = 0, failed = 0;
 async function test(name, fn) {
   if (only && !name.includes(only)) return;
+  if (ENGINE !== 'chromium' && /swipe\(/.test(String(fn))) { console.log('SKIP: ' + name); return; }
   try { await fn(); passed++; console.log('PASS: ' + name); }
   catch (e) { failed++; console.log('FAIL: ' + name + '\n' + (e.stack || e)); }
   for (const c of browser.contexts()) await c.close();
