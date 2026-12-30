@@ -7,6 +7,11 @@ const MNAME = Object.fromEntries(MODS);
 const MCOLOR = {'01':'#7c5cff','02':'#0ea5a5','03':'#3b6cf6','04':'#e08b1a','05':'#c2410c','06':'#16a34a'};
 const SHARD = 600;
 const LETTERS = 'ABCDEFGH';
+const MAX_Q_SEC = 600;
+const WRONG_REASONS = ['审题马虎', '二选一纠结', '知识点盲区', '计算失误', '时间不够蒙的'];
+const AUTO_SYNC_BATCH = 10;
+const AUTO_SYNC_COOLDOWN_MS = 15000;
+const AUTO_SYNC_DEBOUNCE_MS = 350;
 
 /* ---------------- 小工具 ---------------- */
 const $ = (s, r = document) => r.querySelector(s);
@@ -69,21 +74,66 @@ function setNs(name) { NS.cur = name ? '.u' + name : ''; }
 // 首次登录时，把登录前攒在本机的记录迁移到该账号名下（仅当账号里还没有数据）
 function migrateGuestToUser(name) {
   const ns = '.u' + name;
-  for (const k of ['wrong', 'star', 'log', 'paper', 'deleted']) {
+  for (const k of ['wrong', 'star', 'log', 'paper', 'paperHistory', 'drillHistory', 'prefs', 'lastPaper', 'deleted']) {
     const g = LS.getRaw('', k);
-    if (!g) continue;
+    if (g == null) continue;
     const cur = LS.getRaw(ns, k);
-    const empty = !cur || (Array.isArray(cur) ? cur.length === 0 : Object.keys(cur).length === 0);
+    const empty = cur == null || (Array.isArray(cur) ? cur.length === 0 : (typeof cur === 'object' ? Object.keys(cur).length === 0 : false));
     if (!empty) continue;
     try { localStorage.setItem('xc' + ns + '.' + k, JSON.stringify(g)); } catch (e) {}
     LS.delRaw('', k);
   }
+}
+function buildLogEntry(q, loc, pick, ok, sec, mode, pid, ts = Date.now()) {
+  const safeSec = Math.max(0, Math.min(MAX_Q_SEC, Math.round(Number(sec) || 0)));
+  const kp = [];
+  if (q && q.k && q.k !== 'none') kp.push(q.k);
+  const rec = {
+    id: q.id,
+    qid: q.id,
+    loc,
+    pick: pick || '',
+    ans: q.a || '',
+    ok: !!ok,
+    sec: safeSec,
+    m: q.m,
+    tp: q.t || '',
+    kp,
+    mode: mode || 'drill',
+    d: dayKey(new Date(ts)),
+    t: ts,
+    ts,
+  };
+  if (pid != null) rec.pid = pid;
+  return rec;
 }
 const Store = {
   wrong: () => LS.get('wrong', {}),
   star: () => LS.get('star', {}),
   log: () => LS.get('log', []),
   paperP: () => LS.get('paper', {}),
+  paperHistory: () => {
+    const h = LS.get('paperHistory', []);
+    return Array.isArray(h) ? h : [];
+  },
+  drillHistory: () => {
+    const h = LS.get('drillHistory', []);
+    return Array.isArray(h) ? h : [];
+  },
+  prefs: () => normalizePrefs(LS.get('prefs', null), LS.get('lastPaper', null)),
+  setPref(section, val) {
+    const p = Store.prefs();
+    const ts = Date.now();
+    if (section === 'lastPaper') {
+      if (p.lastPaper && p.lastPaper.pid === val) return;
+      p.lastPaper = { pid: val, ts };
+      LS.set('lastPaper', val);
+    } else if (section === 'drill' && val && typeof val === 'object') {
+      p.drill = { ...val, ts };
+    }
+    LS.set('prefs', p);
+    Sync.touch();
+  },
   deleted: () => normalizeDeleted(LS.get('deleted', null)),
   markDeleted(kind, id, ts = Date.now()) {
     if (kind !== 'wrong' && kind !== 'star') return;
@@ -108,10 +158,25 @@ const Store = {
     LS.set('log', l.length > 30000 ? l.slice(-30000) : l);
     Sync.touch();
   },
+  addPaperHistory(entry) {
+    if (!entry || typeof entry !== 'object') return;
+    const h = Store.paperHistory();
+    h.push(entry);
+    LS.set('paperHistory', h);
+    Sync.touch();
+  },
+  addDrillHistory(entry) {
+    if (!entry || typeof entry !== 'object') return;
+    const h = Store.drillHistory();
+    h.push(entry);
+    LS.set('drillHistory', h);
+    Sync.touch();
+  },
   markWrong(q, loc, ok) {
     const w = Store.wrong();
     if (!ok) {
-      w[q.id] = { n: ((w[q.id] || {}).n || 0) + 1, t: Date.now(), loc, m: q.m };
+      const prev = w[q.id] || {};
+      w[q.id] = { ...prev, n: (prev.n || 0) + 1, t: Date.now(), loc, m: q.m };
       LS.set('wrong', w);
       Store.clearDeleted('wrong', q.id);
       Sync.touch();
@@ -125,6 +190,22 @@ const Store = {
       return true;
     }
     return false;
+  },
+  setWrongReason(qid, reason, note) {
+    const w = Store.wrong();
+    const k = String(qid);
+    if (!w[k]) return false;
+    const next = { ...w[k], t: Date.now() };
+    if (reason) next.reason = String(reason);
+    else delete next.reason;
+    if (note !== undefined) {
+      if (note) next.note = String(note);
+      else delete next.note;
+    }
+    w[k] = next;
+    LS.set('wrong', w);
+    Sync.touch();
+    return true;
   },
   toggleStar(q, loc) {
     const s = Store.star();
@@ -301,7 +382,10 @@ function mergeMap(local, remote, deletedMap) {
     const cur = out[k];
     if (!cur) { out[k] = { ...v }; continue; }
     const newer = (v.t || 0) > (cur.t || 0) ? v : cur;
+    const older = newer === v ? cur : v;
     const merged = { ...newer };
+    if (!('reason' in merged) && older.reason) merged.reason = older.reason;
+    if (!('note' in merged) && older.note) merged.note = older.note;
     if ('n' in cur || 'n' in v) merged.n = Math.max(v.n || 1, cur.n || 1);
     out[k] = merged;
   }
@@ -329,7 +413,7 @@ function pruneDeleted(deletedMap, liveMap) {
 }
 
 function mergeLogs(local, remote) {
-  const seen = new Set(), out = [];
+  const idxMap = new Map(), out = [];
   const rArr = Array.isArray(remote) ? remote : [];
   const lArr = Array.isArray(local) ? local : [];
   for (const r of [...lArr, ...rArr]) {
@@ -338,12 +422,186 @@ function mergeLogs(local, remote) {
     if (qid == null) continue;
     const ts = r.t != null ? r.t : (r.ts != null ? r.ts : 0);
     const key = String(qid) + '|' + String(ts);
-    if (seen.has(key)) continue;
-    seen.add(key); out.push(r);
+    if (idxMap.has(key)) {
+      const pos = idxMap.get(key);
+      if (Object.keys(r).length > Object.keys(out[pos]).length) out[pos] = r;
+      continue;
+    }
+    idxMap.set(key, out.length);
+    out.push(r);
   }
   out.sort((a, b) => (a.t ?? a.ts ?? 0) - (b.t ?? b.ts ?? 0));
   const cap = Math.max(30000, rArr.length);
   return out.length > cap ? out.slice(-cap) : out;
+}
+
+function normalizePrefs(raw, legacyLastPaper) {
+  const out = {};
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    if (raw.lastPaper && typeof raw.lastPaper === 'object' && raw.lastPaper.pid != null) {
+      out.lastPaper = { pid: raw.lastPaper.pid, ts: Number(raw.lastPaper.ts) || 0 };
+    }
+    if (raw.drill && typeof raw.drill === 'object') {
+      out.drill = { ...raw.drill, ts: Number(raw.drill.ts) || 0 };
+    }
+  }
+  if (!out.lastPaper && legacyLastPaper != null) {
+    out.lastPaper = { pid: legacyLastPaper, ts: 0 };
+  }
+  return out;
+}
+
+function mergePrefs(localPrefs, remotePrefs) {
+  const l = normalizePrefs(localPrefs, null);
+  const r = normalizePrefs(remotePrefs, null);
+  const out = {};
+  for (const key of ['lastPaper', 'drill']) {
+    const lv = l[key], rv = r[key];
+    if (lv && !rv) out[key] = { ...lv };
+    else if (!lv && rv) out[key] = { ...rv };
+    else if (lv && rv) out[key] = (rv.ts || 0) > (lv.ts || 0) ? { ...rv } : { ...lv };
+  }
+  return out;
+}
+
+function mergeDrillHistory(local, remote) {
+  const idxMap = new Map(), out = [];
+  const lArr = Array.isArray(local) ? local : [];
+  const rArr = Array.isArray(remote) ? remote : [];
+  for (const r of [...lArr, ...rArr]) {
+    if (!r || typeof r !== 'object') continue;
+    const ts = Number(r.ts) || 0;
+    const key = String(r.mode || 'drill') + '|' + String(r.title || '') + '|' + String(ts);
+    if (idxMap.has(key)) {
+      const pos = idxMap.get(key);
+      if (Object.keys(r).length > Object.keys(out[pos]).length) out[pos] = r;
+      continue;
+    }
+    idxMap.set(key, out.length);
+    out.push(r);
+  }
+  out.sort((a, b) => (a.ts || 0) - (b.ts || 0));
+  return out;
+}
+
+function mergePaperHistory(local, remote) {
+  const idxMap = new Map(), out = [];
+  const lArr = Array.isArray(local) ? local : [];
+  const rArr = Array.isArray(remote) ? remote : [];
+  for (const r of [...lArr, ...rArr]) {
+    if (!r || typeof r !== 'object') continue;
+    if (r.pid == null && !r.title) continue;
+    const ts = Number(r.ts) || 0;
+    const key = String(r.pid ?? '') + '|' + String(ts);
+    if (idxMap.has(key)) {
+      const pos = idxMap.get(key);
+      if (Object.keys(r).length > Object.keys(out[pos]).length) out[pos] = r;
+      continue;
+    }
+    idxMap.set(key, out.length);
+    out.push(r);
+  }
+  out.sort((a, b) => (a.ts || 0) - (b.ts || 0));
+  return out;
+}
+
+function buildSummary(snap) {
+  const log = Array.isArray(snap && snap.log) ? snap.log : [];
+  const wrong = snap && snap.wrong && typeof snap.wrong === 'object' ? snap.wrong : {};
+  const paperHistory = Array.isArray(snap && snap.paperHistory) ? snap.paperHistory : [];
+  const drillHistory = Array.isArray(snap && snap.drillHistory) ? snap.drillHistory : [];
+  const total = log.length;
+  const correct = log.filter(x => x && x.ok).length;
+  const cutoff7d = Date.now() - 7 * 24 * 3600 * 1000;
+
+  let secSum = 0, secCnt = 0;
+  let recent7dTotal = 0, recent7dOk = 0;
+  const allMod = {};
+  const recent7dMod = {};
+  const dayMap = {};
+
+  for (const r of log) {
+    if (!r || typeof r !== 'object') continue;
+    const ts = Number(r.ts != null ? r.ts : r.t) || 0;
+    const dKey = r.d || (ts ? dayKey(new Date(ts)) : '');
+    const m = r.m;
+    const ok = !!r.ok;
+    const hasSec = typeof r.sec === 'number' && Number.isFinite(r.sec) && r.sec >= 0;
+    if (dKey) {
+      if (!dayMap[dKey]) dayMap[dKey] = { total: 0, correct: 0, sec: 0 };
+      dayMap[dKey].total++;
+      if (ok) dayMap[dKey].correct++;
+      if (hasSec) dayMap[dKey].sec += r.sec;
+    }
+    if (hasSec) {
+      secSum += r.sec;
+      secCnt++;
+    }
+    if (m) {
+      if (!allMod[m]) allMod[m] = { name: MNAME[m] || m, total: 0, correct: 0, secSum: 0, secCnt: 0 };
+      allMod[m].total++;
+      if (ok) allMod[m].correct++;
+      if (hasSec) {
+        allMod[m].secSum += r.sec;
+        allMod[m].secCnt++;
+      }
+    }
+    if (ts >= cutoff7d) {
+      recent7dTotal++;
+      if (ok) recent7dOk++;
+      if (m) {
+        if (!recent7dMod[m]) recent7dMod[m] = { name: MNAME[m] || m, total: 0, correct: 0 };
+        recent7dMod[m].total++;
+        if (ok) recent7dMod[m].correct++;
+      }
+    }
+  }
+
+  let streak = 0;
+  for (let i = 0; i < 400; i++) {
+    const d = new Date(); d.setDate(d.getDate() - i);
+    if (dayMap[dayKey(d)]) streak++;
+    else if (i > 0) break;
+  }
+
+  const byModule = {};
+  for (const [m, st] of Object.entries(allMod)) {
+    byModule[m] = {
+      name: st.name,
+      total: st.total,
+      correct: st.correct,
+      accuracy: pct(st.correct, st.total),
+      avgSec: st.secCnt ? Math.round(st.secSum / st.secCnt) : null,
+    };
+  }
+  const recent7dByModule = {};
+  for (const [m, st] of Object.entries(recent7dMod)) {
+    recent7dByModule[m] = {
+      name: st.name,
+      total: st.total,
+      correct: st.correct,
+      accuracy: pct(st.correct, st.total),
+    };
+  }
+
+  return {
+    totalAnswered: total,
+    totalCorrect: correct,
+    accuracy: pct(correct, total),
+    avgSec: secCnt ? Math.round(secSum / secCnt) : null,
+    streakDays: streak,
+    activeDays: Object.keys(dayMap).length,
+    unmasteredWrong: Object.keys(wrong).length,
+    papersCompleted: paperHistory.length,
+    drillsCompleted: drillHistory.length,
+    recent7d: {
+      totalAnswered: recent7dTotal,
+      totalCorrect: recent7dOk,
+      accuracy: pct(recent7dOk, recent7dTotal),
+      byModule: recent7dByModule,
+    },
+    byModule,
+  };
 }
 
 function mergePaper(local, remote) {
@@ -372,7 +630,9 @@ function isRecordSetEmpty(snap) {
   const wLen = snap.wrong && typeof snap.wrong === 'object' ? Object.keys(snap.wrong).length : 0;
   const sLen = snap.star && typeof snap.star === 'object' ? Object.keys(snap.star).length : 0;
   const pLen = snap.paper && typeof snap.paper === 'object' ? Object.keys(snap.paper).length : 0;
-  return logLen === 0 && wLen === 0 && sLen === 0 && pLen === 0;
+  const phLen = Array.isArray(snap.paperHistory) ? snap.paperHistory.length : 0;
+  const dhLen = Array.isArray(snap.drillHistory) ? snap.drillHistory.length : 0;
+  return logLen === 0 && wLen === 0 && sLen === 0 && pLen === 0 && phLen === 0 && dhLen === 0;
 }
 
 function validateMergeSafety(remote, merged) {
@@ -393,6 +653,22 @@ function validateMergeSafety(remote, merged) {
     return {
       ok: false,
       message: `安全校验拦截：合并后套卷进度数量（${mPaperKeys.length}）少于云端（${rPaperKeys.length}），已中止推送，未覆盖云端历史。`,
+    };
+  }
+  const rHistLen = Array.isArray(remote.paperHistory) ? remote.paperHistory.length : 0;
+  const mHistLen = Array.isArray(merged.paperHistory) ? merged.paperHistory.length : 0;
+  if (mHistLen < rHistLen) {
+    return {
+      ok: false,
+      message: `安全校验拦截：合并后套卷交卷汇总条数（${mHistLen}）少于云端（${rHistLen}），已中止推送，未覆盖云端历史。`,
+    };
+  }
+  const rDrillLen = Array.isArray(remote.drillHistory) ? remote.drillHistory.length : 0;
+  const mDrillLen = Array.isArray(merged.drillHistory) ? merged.drillHistory.length : 0;
+  if (mDrillLen < rDrillLen) {
+    return {
+      ok: false,
+      message: `安全校验拦截：合并后专项练习批次记录条数（${mDrillLen}）少于云端（${rDrillLen}），已中止推送，未覆盖云端历史。`,
     };
   }
   const del = normalizeDeleted(merged.deleted);
@@ -420,6 +696,7 @@ const GH_DEFAULTS = {
   repo: 'felix-lj-ct/gongkao-records',
   path: 'records/progress.json',
   token: '',
+  autoSync: true,
   lastSyncAt: 0,
   lastAction: '',
   dirty: 0,
@@ -459,6 +736,11 @@ function fmtShortTime(ts) {
 
 const GhSync = {
   busy: false,
+  autoState: 'idle', // 'idle' | 'syncing' | 'ok' | 'err'
+  autoTimer: null,
+  lastAutoAt: 0,
+  batchCount: 0,
+  pendingAuto: false,
 
   cfg() {
     try {
@@ -487,6 +769,67 @@ const GhSync = {
 
   hasToken() {
     return !!this.cfg().token.trim();
+  },
+
+  canAutoSync() {
+    if (Auth.server !== false) return false;
+    const c = this.cfg();
+    if (c.autoSync === false) return false;
+    return this.parseTarget(c).ok;
+  },
+
+  noteAnswered(isBatchDone) {
+    this.batchCount++;
+    if (isBatchDone || this.batchCount >= AUTO_SYNC_BATCH) {
+      this.batchCount = 0;
+      this.scheduleAutoSync(isBatchDone ? 'batch_done' : 'batch_10', { immediate: !!isBatchDone });
+    }
+  },
+
+  scheduleAutoSync(reason, opts = {}) {
+    if (!this.canAutoSync()) return false;
+    const immediate = !!opts.immediate;
+    const now = Date.now();
+    const waitCooldown = immediate ? 0 : Math.max(0, AUTO_SYNC_COOLDOWN_MS - (now - this.lastAutoAt));
+    const delay = Math.max(AUTO_SYNC_DEBOUNCE_MS, waitCooldown);
+    if (this.autoTimer) clearTimeout(this.autoTimer);
+    this.autoTimer = setTimeout(() => {
+      this.autoTimer = null;
+      this.runAutoSync(reason);
+    }, delay);
+    return true;
+  },
+
+  async runAutoSync(reason) {
+    if (!this.canAutoSync()) return { ok: false, skipped: true };
+    if (this.busy) {
+      this.pendingAuto = true;
+      return { ok: false, skipped: true, busy: true };
+    }
+    this.busy = true;
+    this.autoState = 'syncing';
+    this.lastAutoAt = Date.now();
+    syncNav();
+    let res;
+    try {
+      res = await this.pushSync({ auto: true, reason });
+    } catch (e) {
+      res = { ok: false, message: '自动同步异常：' + (e && e.message ? e.message : String(e)) };
+    } finally {
+      this.busy = false;
+    }
+    this.autoState = res && res.ok ? 'ok' : 'err';
+    syncNav();
+    if (res && res.ok) {
+      toast(res.restored ? '已从云端恢复记录' : '已自动安全同步到云端');
+    } else if (res && !res.skipped) {
+      toast('云同步暂未成功，记录已安全保存在本地');
+    }
+    if (this.pendingAuto) {
+      this.pendingAuto = false;
+      if (this.cfg().dirty > 0) this.scheduleAutoSync('pending');
+    }
+    return res;
   },
 
   parseTarget(c) {
@@ -584,27 +927,35 @@ const GhSync = {
   parsePayload(raw) {
     if (!raw || typeof raw !== 'object') return null;
     const src = (raw.data && typeof raw.data === 'object' && !Array.isArray(raw.data)) ? raw.data : raw;
-    const hasAny = ('wrong' in src) || ('star' in src) || ('log' in src) || ('paper' in src);
+    const hasAny = ('wrong' in src) || ('star' in src) || ('log' in src) || ('paper' in src) || ('paperHistory' in src) || ('drillHistory' in src);
     if (!hasAny) return null;
     return {
       wrong: src.wrong && typeof src.wrong === 'object' && !Array.isArray(src.wrong) ? src.wrong : {},
       star: src.star && typeof src.star === 'object' && !Array.isArray(src.star) ? src.star : {},
       log: Array.isArray(src.log) ? src.log : [],
       paper: src.paper && typeof src.paper === 'object' && !Array.isArray(src.paper) ? src.paper : {},
+      paperHistory: Array.isArray(src.paperHistory) ? src.paperHistory : [],
+      drillHistory: Array.isArray(src.drillHistory) ? src.drillHistory : [],
+      prefs: normalizePrefs(src.prefs, src.lastPaper ?? null),
       deleted: normalizeDeleted(src.deleted),
     };
   },
 
   localSnapshot() {
-    return {
-      schemaVersion: 1,
+    const base = {
+      schemaVersion: 2,
       updatedAt: new Date().toISOString(),
       wrong: Store.wrong(),
       star: Store.star(),
       log: Store.log(),
       paper: Store.paperP(),
+      paperHistory: Store.paperHistory(),
+      drillHistory: Store.drillHistory(),
+      prefs: Store.prefs(),
       deleted: Store.deleted(),
     };
+    base.summary = buildSummary(base);
+    return base;
   },
 
   computeMerged(remote) {
@@ -615,19 +966,27 @@ const GhSync = {
     const ns = mergeMap(local.star, remote.star, mergedDel.star);
     const nl = mergeLogs(local.log, remote.log);
     const np = mergePaper(local.paper, remote.paper);
+    const nph = mergePaperHistory(local.paperHistory, remote.paperHistory);
+    const ndh = mergeDrillHistory(local.drillHistory, remote.drillHistory);
+    const nprefs = mergePrefs(local.prefs, remote.prefs);
     const nd = {
       wrong: pruneDeleted(mergedDel.wrong, nw),
       star: pruneDeleted(mergedDel.star, ns),
     };
-    return {
-      schemaVersion: 1,
+    const out = {
+      schemaVersion: 2,
       updatedAt: new Date().toISOString(),
       wrong: nw,
       star: ns,
       log: nl,
       paper: np,
+      paperHistory: nph,
+      drillHistory: ndh,
+      prefs: nprefs,
       deleted: nd,
     };
+    out.summary = buildSummary(out);
+    return out;
   },
 
   applySnapshotToLocal(snap) {
@@ -635,6 +994,13 @@ const GhSync = {
     LS.set('star', snap.star || {});
     LS.set('log', Array.isArray(snap.log) ? snap.log : []);
     LS.set('paper', snap.paper || {});
+    LS.set('paperHistory', Array.isArray(snap.paperHistory) ? snap.paperHistory : []);
+    LS.set('drillHistory', Array.isArray(snap.drillHistory) ? snap.drillHistory : []);
+    const nprefs = normalizePrefs(snap.prefs, null);
+    LS.set('prefs', nprefs);
+    if (nprefs.lastPaper && nprefs.lastPaper.pid != null) {
+      LS.set('lastPaper', nprefs.lastPaper.pid);
+    }
     LS.set('deleted', normalizeDeleted(snap.deleted));
     return snap;
   },
@@ -683,7 +1049,7 @@ const GhSync = {
     return { ok: true, exists: true, sha: r.data.sha, data: norm };
   },
 
-  async pushSync() {
+  async pushSync(opts = {}) {
     const t = this.parseTarget();
     if (!t.ok) return { ok: false, message: t.error };
     const url = `https://api.github.com/repos/${encodeURIComponent(t.owner)}/${encodeURIComponent(t.repoName)}/contents/${t.encodedPath}`;
@@ -697,14 +1063,18 @@ const GhSync = {
     // 2. 空缓存 / 远端非空安全保护：本地记录为空且远端已有记录时，直接拦截推送并恢复云端到本地
     if (rf.exists && rf.data && isRecordSetEmpty(localSnap) && !isRecordSetEmpty(rf.data)) {
       const restored = {
-        schemaVersion: 1,
+        schemaVersion: 2,
         updatedAt: new Date().toISOString(),
         wrong: { ...(rf.data.wrong || {}) },
         star: { ...(rf.data.star || {}) },
         log: Array.isArray(rf.data.log) ? rf.data.log.slice() : [],
         paper: { ...(rf.data.paper || {}) },
+        paperHistory: Array.isArray(rf.data.paperHistory) ? rf.data.paperHistory.slice() : [],
+        drillHistory: Array.isArray(rf.data.drillHistory) ? rf.data.drillHistory.slice() : [],
+        prefs: normalizePrefs(rf.data.prefs, null),
         deleted: normalizeDeleted(rf.data.deleted),
       };
+      restored.summary = buildSummary(restored);
       this.applySnapshotToLocal(restored);
       this.save({ lastSyncAt: Date.now(), lastAction: 'restore', dirty: 0, verified: true });
       syncNav();
@@ -725,7 +1095,7 @@ const GhSync = {
 
     const now = Date.now();
     const body = {
-      message: `同步刷题进度 ${fmtDateTime(now)}`,
+      message: `${opts && opts.auto ? '自动' : ''}同步刷题进度 ${fmtDateTime(now)}`,
       content: utf8ToB64(JSON.stringify(merged, null, 2)),
     };
     if (rf.exists) body.sha = rf.sha;
@@ -740,7 +1110,7 @@ const GhSync = {
 
     // 5. 推送成功后回写合并后的完整数据到本地，确保双端一致
     this.applySnapshotToLocal(merged);
-    this.save({ lastSyncAt: now, lastAction: 'push', dirty: 0, verified: true });
+    this.save({ lastSyncAt: now, lastAction: opts && opts.auto ? 'auto-push' : 'push', dirty: 0, verified: true });
     syncNav();
     return {
       ok: true,
@@ -803,7 +1173,25 @@ let RUN = null, TIMER = null;
 function saveRun() { try { sessionStorage.setItem('xc.run', JSON.stringify(RUN)); } catch (e) {} }
 function loadRun() { try { RUN = JSON.parse(sessionStorage.getItem('xc.run') || 'null'); } catch (e) { RUN = null; } }
 function startRun(kind, title, locs, opt = {}) {
-  RUN = { kind, title, locs, idx: 0, ans: {}, judged: {}, res: {}, t0: Date.now(), paper: opt.paper ?? null, done: false };
+  const now = Date.now();
+  const mode = opt.mode || (kind === 'paper' ? 'paper' : 'drill');
+  RUN = {
+    kind,
+    mode,
+    title,
+    locs,
+    idx: 0,
+    ans: {},
+    judged: {},
+    res: {},
+    qSec: {},
+    qShownAt: now,
+    t0: now,
+    paper: opt.paper ?? null,
+    filter: opt.filter ?? null,
+    batchRecorded: false,
+    done: false,
+  };
   saveRun(); location.hash = '#/run';
 }
 
@@ -871,8 +1259,11 @@ function drawAcct() {
       let sub = '未配置 Token';
       let dot = '';
       if (hasTok) {
-        if (dirty > 0) {
-          sub = `${dirty} 项待同步`;
+        if (GhSync.autoState === 'syncing') {
+          sub = '自动同步中…';
+          dot = '<span class="dot-warn"></span>';
+        } else if (dirty > 0) {
+          sub = GhSync.autoState === 'err' ? `同步失败 · ${dirty} 项待同步` : `${dirty} 项待同步`;
           dot = '<span class="dot-warn"></span>';
         } else if (cfg.lastSyncAt) {
           sub = `已同步 ${fmtShortTime(cfg.lastSyncAt)}`;
@@ -930,7 +1321,8 @@ route(/^\/home$/, async v => {
   const ok = lg.filter(x => x.ok).length;
   const w = Object.keys(Store.wrong()).length;
   const maxQ = Math.max(...meta.mods.map(x => x.q));
-  const last = LS.get('lastPaper', null);
+  const lastPref = Store.prefs().lastPaper;
+  const last = lastPref && lastPref.pid != null ? lastPref.pid : LS.get('lastPaper', null);
   const pIdx = last != null ? papers.papers[last] : null;
 
   v.innerHTML = `
@@ -1039,7 +1431,7 @@ route(/^\/paper\/(\d+)$/, async (v, m) => {
   const data = await D.papers();
   const p = data.papers[idx];
   if (!p) { location.hash = '#/papers'; return; }
-  LS.set('lastPaper', idx);
+  Store.setPref('lastPaper', idx);
   const prog = Store.paperP()[idx];
   const answered = prog ? Object.values(prog.ans || {}).filter(Boolean).length : 0;
   const allLocs = () => Object.keys(p.m).reduce((a, c) => { const [st, n] = p.m[c]; for (let i = 0; i < n; i++) a.push(st + i); return a; }, []);
@@ -1079,21 +1471,22 @@ route(/^\/paper\/(\d+)$/, async (v, m) => {
   const beginPaper = () => {
     const locs = allLocs();
     if (prog) {
-      RUN = { kind: 'paper', title: p.t, locs, idx: prog.idx || 0, ans: prog.ans || {}, judged: prog.judged || {}, res: prog.res || {}, t0: Date.now(), paper: idx, done: !!prog.done };
+      const now = Date.now();
+      RUN = { kind: 'paper', mode: 'paper', title: p.t, locs, idx: prog.idx || 0, ans: prog.ans || {}, judged: prog.judged || {}, res: prog.res || {}, qSec: prog.qSec ? { ...prog.qSec } : {}, qShownAt: now, t0: prog.t0 || now, paper: idx, filter: null, batchRecorded: false, done: !!prog.done };
       saveRun(); location.hash = '#/run';
-    } else startRun('paper', p.t, locs, { paper: idx });
+    } else startRun('paper', p.t, locs, { paper: idx, mode: 'paper' });
   };
   $('#all').onclick = beginPaper;
   $$('[data-c]', v).forEach(el => el.onclick = () => {
     const c = el.dataset.c, [st, n] = p.m[c];
     const locs = []; for (let i = 0; i < n; i++) locs.push(st + i);
-    startRun('part', p.t + ' · ' + MNAME[c], locs, { paper: idx });
+    startRun('part', p.t + ' · ' + MNAME[c], locs, { paper: idx, mode: 'drill' });
   });
   if (prog) {
     $('#resume').onclick = beginPaper;
     $('#restart').onclick = () => {
       const pp = Store.paperP(); delete pp[idx]; LS.set('paper', pp); Sync.touch();
-      startRun('paper', p.t, allLocs(), { paper: idx });
+      startRun('paper', p.t, allLocs(), { paper: idx, mode: 'paper' });
     };
   }
 });
@@ -1102,7 +1495,17 @@ route(/^\/paper\/(\d+)$/, async (v, m) => {
 route(/^\/drill$/, async (v, m, q) => {
   const [meta, bk] = await Promise.all([D.meta(), D.buckets()]);
   const N = meta.total;
-  const st = { m: q.get('m') || 'all', t: q.get('t') || 'all', k: q.get('k') || 'all', y: 'all', r: 'all', n: 20, dedupe: true, order: 'rand' };
+  const savedDrill = Store.prefs().drill || {};
+  const st = {
+    m: q.get('m') || 'all',
+    t: q.get('t') || 'all',
+    k: q.get('k') || 'all',
+    y: savedDrill.y || 'all',
+    r: savedDrill.r || 'all',
+    n: Number(savedDrill.n) || 20,
+    dedupe: savedDrill.dedupe !== undefined ? !!savedDrill.dedupe : true,
+    order: savedDrill.order === 'seq' ? 'seq' : 'rand',
+  };
   const uniqSet = new Set(bk.uniq);
 
   const qm = new Array(N), qt = new Array(N), qk = new Array(N), qy = new Array(N), qr = new Array(N);
@@ -1214,11 +1617,13 @@ route(/^\/drill$/, async (v, m, q) => {
   drawFilters(); drawCount();
 
   $('#start').onclick = () => {
+    const filterSnap = { m: st.m, t: st.t, k: st.k, y: st.y, r: st.r, n: st.n, dedupe: st.dedupe, order: st.order };
+    Store.setPref('drill', filterSnap);
     let locs = match();
     if (st.order === 'rand') for (let i = locs.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [locs[i], locs[j]] = [locs[j], locs[i]]; }
     locs = locs.slice(0, st.n);
     const name = [st.m === 'all' ? '全模块' : MNAME[st.m], st.t !== 'all' ? st.t : '', st.k !== 'all' ? st.k : ''].filter(Boolean).join(' · ');
-    startRun('drill', '专项：' + name, locs);
+    startRun('drill', '专项：' + name, locs, { mode: 'drill', filter: filterSnap });
   };
 });
 
@@ -1248,13 +1653,13 @@ route(/^\/wrong$/, async v => {
   const w = Store.wrong();
   const ids = Object.keys(w).sort((a, b) => w[b].t - w[a].t);
   v.innerHTML = `<h1 class="pg">错题本</h1>
-  <p class="sub">做错的题自动进来，重做答对后自动移出。当前 ${ids.length} 题。</p>
+  <p class="sub">做错的题自动进来，重做答对后自动移出。可点选错因标签方便 AI 复盘分析。当前 ${ids.length} 题。</p>
   <div class="row" style="margin-bottom:16px">
     <button class="btn primary" id="redo" ${ids.length ? '' : 'disabled'}>重做全部错题</button>
     <button class="btn" id="clear" ${ids.length ? '' : 'disabled'}>清空</button>
   </div>
   <div id="list"></div>`;
-  $('#redo').onclick = () => startRun('drill', '错题重做', ids.map(id => w[id].loc).filter(x => x != null));
+  $('#redo').onclick = () => startRun('drill', '错题重做', ids.map(id => w[id].loc).filter(x => x != null), { mode: 'wrong' });
   $('#clear').onclick = () => {
     if (!confirm('确定清空错题本？')) return;
     const now = Date.now();
@@ -1266,17 +1671,36 @@ route(/^\/wrong$/, async v => {
   if (!ids.length) { $('#list').innerHTML = '<div class="empty"><div class="big">○</div><p>还没有错题，去做几道题吧</p><a class="btn primary" href="#/drill">开始练习</a></div>'; return; }
 
   const qs = await getQs(ids.map(id => w[id].loc));
-  $('#list').innerHTML = `<div class="rows">${qs.map((q, i) => `<div class="qrow">
+  $('#list').innerHTML = `<div class="rows">${qs.map((q, i) => {
+    const rec = w[ids[i]] || {};
+    return `<div class="qrow">
     <div class="idx">${i + 1}</div>
-    <div class="txt">${q.s.replace(/\n/g, ' ')}</div>
-    <div class="r"><span class="tag red">错 ${w[ids[i]].n || 1} 次</span>
+    <div class="txt-wrap">
+      <div class="txt">${q.s.replace(/\n/g, ' ')}</div>
+      <div class="reason-bar" data-qid="${q.id}">
+        <span class="rlbl">错因</span>
+        ${WRONG_REASONS.map(r => `<button type="button" class="rchip ${rec.reason === r ? 'on' : ''}" data-reason="${esc(r)}" data-qid="${q.id}">${esc(r)}</button>`).join('')}
+      </div>
+    </div>
+    <div class="r"><span class="tag red">错 ${rec.n || 1} 次</span>
       <div class="row" style="gap:6px">
-        <button class="btn sm" data-do="${w[ids[i]].loc}">重做</button>
+        <button class="btn sm" data-do="${rec.loc}">重做</button>
         <button class="btn sm ghost" data-del="${q.id}">移除</button>
-      </div></div></div>`).join('')}</div>`;
+      </div></div></div>`;
+  }).join('')}</div>`;
   $('#list').onclick = e => {
     const b = e.target.closest('button'); if (!b) return;
-    if (b.dataset.do != null) startRun('drill', '错题重做', [+b.dataset.do]);
+    if (b.dataset.reason && b.dataset.qid) {
+      const qid = b.dataset.qid;
+      const cur = (Store.wrong()[qid] || {}).reason || '';
+      const next = cur === b.dataset.reason ? '' : b.dataset.reason;
+      Store.setWrongReason(qid, next);
+      const bar = b.closest('.reason-bar');
+      if (bar) $$('.rchip', bar).forEach(el => el.classList.toggle('on', el.dataset.reason === next));
+      toast(next ? `已标记错因：${next}` : '已取消错因标签');
+      return;
+    }
+    if (b.dataset.do != null) startRun('drill', '错题重做', [+b.dataset.do], { mode: 'wrong' });
     if (b.dataset.del) {
       const ww = Store.wrong();
       delete ww[b.dataset.del];
@@ -1301,7 +1725,7 @@ route(/^\/star$/, async v => {
       <button class="btn sm ghost" data-del="${q.id}">移除</button></div></div></div>`).join('')}</div>`;
   $('#list').onclick = e => {
     const b = e.target.closest('button'); if (!b) return;
-    if (b.dataset.do != null) startRun('drill', '收藏重做', [+b.dataset.do]);
+    if (b.dataset.do != null) startRun('drill', '收藏重做', [+b.dataset.do], { mode: 'star' });
     if (b.dataset.del) {
       const ss = Store.star();
       delete ss[b.dataset.del];
@@ -1399,7 +1823,11 @@ function renderGhSync(v) {
               <button class="eye" type="button" id="ghEye">${showToken ? '隐藏' : '显示'}</button>
             </div>
           </div>
-          <div class="row" style="margin-top:6px">
+          <label class="gh-toggle" for="ghAutoSync">
+            <input id="ghAutoSync" type="checkbox" ${cfg.autoSync !== false ? 'checked' : ''} />
+            <span><b>自动安全云同步</b><i>套卷交卷后、或每做满 10 题 / 本批题做完后静默触发合并同步（仅在已配置 Token 时生效）</i></span>
+          </label>
+          <div class="row" style="margin-top:10px">
             <button class="btn primary" type="submit" id="ghSave">保存配置</button>
             <button class="btn" type="button" id="ghTest">测试连接</button>
             <button class="btn danger" type="button" id="ghClear" ${hasTok ? '' : 'disabled'}>清除 Token</button>
@@ -1461,6 +1889,7 @@ function renderGhSync(v) {
       repo: ($('#ghRepo', v).value || '').trim() || GH_DEFAULTS.repo,
       path: ($('#ghPath', v).value || '').trim() || GH_DEFAULTS.path,
       token: ($('#ghToken', v).value || '').trim(),
+      autoSync: $('#ghAutoSync', v) ? !!$('#ghAutoSync', v).checked : true,
     });
 
     const persistInputs = () => {
@@ -1493,6 +1922,12 @@ function renderGhSync(v) {
       showToken = !showToken;
       inp.type = showToken ? 'text' : 'password';
       $('#ghEye', v).textContent = showToken ? '隐藏' : '显示';
+    };
+
+    const autoChk = $('#ghAutoSync', v);
+    if (autoChk) autoChk.onchange = () => {
+      GhSync.save({ autoSync: !!autoChk.checked });
+      toast(autoChk.checked ? '已开启自动安全云同步' : '已关闭自动云同步');
     };
 
     $('#ghForm', v).onsubmit = e => {
@@ -1807,7 +2242,7 @@ route(/^\/stats$/, async v => {
   };
   $('#reset').onclick = () => {
     if (!confirm('将清空本机作答记录、错题本、收藏，确定？（不会删除 GitHub 云端历史）')) return;
-    ['wrong', 'star', 'log', 'paper', 'deleted'].forEach(k => localStorage.removeItem(LS.key(k)));
+    ['wrong', 'star', 'log', 'paper', 'paperHistory', 'drillHistory', 'prefs', 'lastPaper', 'deleted'].forEach(k => localStorage.removeItem(LS.key(k)));
     Sync.touch();
     nav();
   };
@@ -1819,7 +2254,18 @@ route(/^\/run$/, async v => {
   if (!RUN || !RUN.locs.length) { location.hash = '#/home'; return; }
   const total = RUN.locs.length;
   const isPaper = RUN.kind === 'paper';
+  const runMode = RUN.mode || (isPaper ? 'paper' : 'drill');
   if (!RUN.res) RUN.res = {};
+  if (!RUN.qSec) RUN.qSec = {};
+  if (!RUN.qShownAt) RUN.qShownAt = Date.now();
+
+  function flushQTime(idx) {
+    if (idx == null || !RUN.qShownAt) return;
+    const now = Date.now();
+    const delta = Math.max(0, Math.min(MAX_Q_SEC, Math.round((now - RUN.qShownAt) / 1000)));
+    RUN.qSec[idx] = Math.min(MAX_Q_SEC, (RUN.qSec[idx] || 0) + delta);
+    RUN.qShownAt = now;
+  }
 
   v.innerHTML = `
   <div class="pbar">
@@ -1910,13 +2356,43 @@ route(/^\/run$/, async v => {
     $('#prev').onclick = () => go(i - 1);
     $('#next').onclick = () => go(i + 1);
     $('#star').onclick = () => { const on = Store.toggleStar(q, loc); toast(on ? '已收藏' : '已取消收藏'); syncNav(); draw(); };
+    $$('.rchip', box).forEach(b => b.onclick = () => {
+      const qid = b.dataset.qid;
+      const cur = (Store.wrong()[qid] || {}).reason || '';
+      const next = cur === b.dataset.reason ? '' : b.dataset.reason;
+      Store.setWrongReason(qid, next);
+      $$('.rchip', box).forEach(el => el.classList.toggle('on', el.dataset.reason === next));
+      toast(next ? `已标记错因：${next}` : '已取消错因标签');
+    });
+    const rnote = $('#rnote', box);
+    if (rnote) {
+      const saveNote = () => {
+        const qid = rnote.dataset.qid;
+        const val = rnote.value.trim();
+        const cur = (Store.wrong()[qid] || {}).note || '';
+        if (val === cur) return;
+        Store.setWrongReason(qid, (Store.wrong()[qid] || {}).reason || '', val);
+        toast(val ? '错题备注已保存' : '已清空错题备注');
+      };
+      rnote.onblur = saveNote;
+      rnote.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); rnote.blur(); } };
+    }
   }
 
   const expHtml = (q, sel) => {
     const right = sel === q.a;
+    const wRec = !right && sel ? Store.wrong()[q.id] : null;
+    const reasonHtml = wRec ? `<div class="reason-box">
+      <div class="reason-bar" data-qid="${q.id}">
+        <span class="rlbl">错因标签（可选）</span>
+        ${WRONG_REASONS.map(r => `<button type="button" class="rchip ${wRec.reason === r ? 'on' : ''}" data-reason="${esc(r)}" data-qid="${q.id}">${esc(r)}</button>`).join('')}
+      </div>
+      <input id="rnote" class="rnote" type="text" maxlength="120" data-qid="${q.id}" value="${esc(wRec.note || '')}" placeholder="补充一句错题备注（可选，回车或失焦自动保存）" />
+    </div>` : '';
     return `<div class="exp">
       <div class="eh"><b>${right ? '✓ 回答正确' : (sel ? '✗ 回答错误' : '○ 未作答')}</b>
         <span class="ans">正确答案 <b class="${right ? '' : 'no'}">${q.a}</b>${sel && !right ? ` · 你的答案 <b class="no">${sel}</b>` : ''}</span></div>
+      ${reasonHtml}
       <div class="body">${q.e ? q.e.replace(/\n/g, '<br>') : '<i class="muted">（本题无解析）</i>'}</div>
     </div>`;
   };
@@ -1941,36 +2417,103 @@ route(/^\/run$/, async v => {
   function judge(i, q) {
     const sel = RUN.ans[i] || '';
     if (!sel) { toast('请先选择答案'); return; }
+    flushQTime(i);
+    const sec = Math.max(0, Math.min(MAX_Q_SEC, RUN.qSec[i] || 0));
     const ok = sel === q.a;
     RUN.judged[i] = true;
     RUN.res[i] = ok ? 1 : 0;
-    Store.addLog({ id: q.id, m: q.m, ok, d: todayKey(), t: Date.now() });
+    Store.addLog(buildLogEntry(q, RUN.locs[i], sel, ok, sec, runMode, RUN.paper, Date.now()));
     const removed = Store.markWrong(q, RUN.locs[i], ok);
     if (ok && removed) toast('答对了，已移出错题本');
     saveRun(); syncNav(); draw();
+    const allJudged = RUN.locs.every((_, idx) => !!RUN.judged[idx]);
+    if (allJudged && !RUN.batchRecorded) {
+      RUN.batchRecorded = true;
+      const now = Date.now();
+      const correctCnt = RUN.locs.filter((_, idx) => RUN.res[idx] === 1).length;
+      const batchSec = Object.values(RUN.qSec || {}).reduce((a, b) => a + (Number(b) || 0), 0);
+      Store.addDrillHistory({
+        title: RUN.title || '',
+        mode: runMode,
+        filter: RUN.filter || null,
+        total: RUN.locs.length,
+        correct: correctCnt,
+        accuracy: pct(correctCnt, RUN.locs.length),
+        sec: batchSec,
+        ts: now,
+      });
+      saveRun();
+    }
+    GhSync.noteAnswered(allJudged);
   }
 
   function judgeAll() {
+    if (RUN.done) return;
+    flushQTime(RUN.idx);
+    const now = Date.now();
+    const totalSec = Math.max(0, Math.round((now - (RUN.t0 || now)) / 1000));
     getQs(RUN.locs).then(qs => {
+      if (RUN.done) return;
+      let answered = 0, correct = 0;
+      const byMod = {};
       qs.forEach((q, i) => {
-        if (RUN.judged[i]) return;
         const sel = RUN.ans[i] || '';
-        RUN.judged[i] = true;
-        if (!sel) return;
-        const ok = sel === q.a;
-        RUN.res[i] = ok ? 1 : 0;
-        Store.addLog({ id: q.id, m: q.m, ok, d: todayKey(), t: Date.now() });
-        Store.markWrong(q, RUN.locs[i], ok);
+        const qSec = Math.max(0, Math.min(MAX_Q_SEC, RUN.qSec[i] || 0));
+        if (!byMod[q.m]) byMod[q.m] = { name: MNAME[q.m] || q.m, total: 0, answered: 0, correct: 0, sec: 0 };
+        byMod[q.m].total++;
+        byMod[q.m].sec += qSec;
+        if (!RUN.judged[i]) {
+          RUN.judged[i] = true;
+          if (sel) {
+            const ok = sel === q.a;
+            RUN.res[i] = ok ? 1 : 0;
+            Store.addLog(buildLogEntry(q, RUN.locs[i], sel, ok, qSec, 'paper', RUN.paper, now + i));
+            Store.markWrong(q, RUN.locs[i], ok);
+          }
+        }
+        if (sel) {
+          answered++;
+          byMod[q.m].answered++;
+          if (sel === q.a) {
+            correct++;
+            byMod[q.m].correct++;
+          }
+        }
       });
+      const modSummary = {};
+      for (const [m, st] of Object.entries(byMod)) {
+        modSummary[m] = {
+          name: st.name,
+          total: st.total,
+          answered: st.answered,
+          correct: st.correct,
+          accuracy: pct(st.correct, st.total),
+          sec: st.sec,
+        };
+      }
+      if (RUN.paper != null) {
+        Store.addPaperHistory({
+          pid: RUN.paper,
+          title: RUN.title || '',
+          total: qs.length,
+          answered,
+          correct,
+          accuracy: pct(correct, qs.length),
+          sec: totalSec,
+          byModule: modSummary,
+          ts: now,
+        });
+      }
       RUN.done = true;
       saveRun(); savePaperProgress(); syncNav(); draw();
+      GhSync.scheduleAutoSync('paper_submit', { immediate: true });
     });
   }
 
   function savePaperProgress() {
     if (RUN.paper == null) return;
     const p = Store.paperP();
-    p[RUN.paper] = { ans: RUN.ans, judged: RUN.judged, res: RUN.res, idx: RUN.idx, done: RUN.done, ts: Date.now() };
+    p[RUN.paper] = { ans: RUN.ans, judged: RUN.judged, res: RUN.res, qSec: RUN.qSec || {}, t0: RUN.t0 || Date.now(), idx: RUN.idx, done: RUN.done, ts: Date.now() };
     LS.set('paper', p);
     Sync.touch();
   }
@@ -1996,7 +2539,10 @@ route(/^\/run$/, async v => {
 
   function go(i) {
     if (i < 0 || i >= total) return;
-    RUN.idx = i; saveRun();
+    flushQTime(RUN.idx);
+    RUN.idx = i;
+    RUN.qShownAt = Date.now();
+    saveRun();
     if (isPaper) savePaperProgress();
     draw();
   }
