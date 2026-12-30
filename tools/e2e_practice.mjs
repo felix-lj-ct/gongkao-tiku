@@ -252,7 +252,7 @@ await test('骨架 B6：同组题切换时材料位置不动，题目回到顶�
 
 await test('骨架：答题卡按模块分组，可筛未答和存疑，可跳题', async () => {
   const p = await open(PHONE);
-  await run(p, `(async()=>{const x=(await D.papers()).papers[0];const L=Object.values(x.m).flatMap(([s,n])=>[...Array(n).keys()].map(i=>s+i));startRun('paper',x.t,L,{paper:0})})()`);
+  await go(p, '#/paper/0'); await click(p, '#all');
   await p.waitForSelector('.opt');
   await click(p, '.opt'); await click(p, '#mark'); await click(p, '#card');
   await p.waitForSelector('.sheet .nums');
@@ -313,6 +313,138 @@ await test('骨架：材料上的笔迹同组共用，题目笔迹各题独立�
   assert.ok(Math.abs(g1[0] - g0[0]) <= 2 && Math.abs(g1[1] - g0[1]) <= 2, `材料笔迹 ${g0} -> ${g1}`);
   await click(p, '#pad'); await click(p, '#spUndo');
   assert.deepEqual(await cnt(), [0, 0], '撤销作用于最近一笔');
+});
+
+/* ---- 报告与历史 ---- */
+const paperStart = async (p, pid = 0) => { await go(p, '#/paper/' + pid); await click(p, '#all'); await p.waitForSelector('.opt'); };
+// 直接写入作答：前 right 题答对，接着 wrong 题答错
+const fill = (p, right, wrong) => run(p, `(async()=>{const qs=await getQs(RUN.locs.slice(0,${right + wrong}));qs.forEach((q,i)=>{RUN.ans[i]=i<${right}?q.a:(q.a==='A'?'B':'A');RUN.qSec[i]=30});saveRun();nav()})()`).then(() => p.waitForTimeout(400));
+const submitRun = async p => { await click(p, '#card'); await p.waitForSelector('[data-submit]'); await click(p, '[data-submit]'); await p.waitForSelector('.dlg'); await click(p, '.dlg [data-v="ok"]'); };
+const oldPaper = ts => ({ ans: { 0: 'A', 1: 'B', 2: 'C' }, judged: Object.fromEntries([...Array(129).keys()].map(i => [i, true])), res: { 0: 1, 1: 0, 2: 1 }, qSec: { 0: 20, 1: 30, 2: 40 }, t0: ts - 9e7, idx: 2, done: true, ts });
+
+await test('报告 B8：交卷后给出正确率、分模块成绩、未答题和只看错题，不能重复交卷', async () => {
+  for (const vp of [PHONE, PAD_V, PAD_H]) {
+    const p = await open(vp);
+    await paperStart(p); await fill(p, 8, 4);
+    await submitRun(p); await p.waitForSelector('.rep-top');
+    const t = (await p.textContent('.rep-top')).replace(/\s+/g, ' ');
+    const N = await run(p, 'D.papers().then(d=>d.papers[0].n)');
+    assert.match(t, new RegExp(`8 ?/ ${N} 题答对`)); assert.equal((await p.textContent('#repAcc')).trim(), '67%');
+    assert.match(t, new RegExp(`${N - 12}未答`));
+    assert.equal(await p.locator('.tbl tbody tr').count(), await run(p, 'D.papers().then(d=>Object.keys(d.papers[0].m).length)'));
+    assert.ok(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth), '报告页不应横向溢出');
+    assert.deepEqual(await run(p, '[Store.log().length,Object.keys(Store.wrong()).length,Store.paperHistory().length]'), [12, 4, 1]);
+    await click(p, '#vBad'); await p.waitForSelector('.exp');
+    assert.equal((await p.textContent('#pos')).trim(), '1/4');
+    assert.match(await p.textContent('.qhead .no'), /第 9 题/);
+    await click(p, '#card'); assert.equal(await p.locator('[data-submit]').count(), 0, '看解析时不再有交卷');
+    await click(p, '[data-x]'); await click(p, '#quit'); await p.waitForSelector('.rep-top');
+    await p.goBack(); await p.goBack(); await p.waitForTimeout(400);
+    assert.equal(await run(p, 'Store.paperHistory().length'), 1);
+    assert.deepEqual(p.errors, []);
+  }
+});
+
+await test('报告：试卷页和列表不再把作答比例写成百分比成绩', async () => {
+  const p = await open(PHONE);
+  await paperStart(p); await fill(p, 8, 4); await click(p, '#next'); await p.waitForTimeout(200);
+  await click(p, '#quit'); await p.waitForSelector('#resume');
+  assert.match((await p.textContent('.result')).replace(/\s+/g, ' '), /12 ?\/ \d+ 题已作答，还没交卷/);
+  assert.doesNotMatch(await p.textContent('.result'), /%/);
+  await go(p, '#/papers'); assert.match(await p.textContent('.pitem[data-i="0"] .go'), /^进度 12\/\d+$/);
+  await go(p, '#/paper/0'); await click(p, '#resume'); await p.waitForSelector('.opt'); await submitRun(p); await p.waitForSelector('.rep-top');
+  await go(p, '#/papers'); assert.match(await p.textContent('.pitem[data-i="0"] .go'), /^已交卷 · 答对 8\/\d+$/);
+  await go(p, '#/paper/0'); await click(p, '#restart'); await click(p, '.dlg [data-v="ok"]'); await p.waitForSelector('.opt');
+  assert.deepEqual(await run(p, '[RUN.idx,Object.keys(RUN.ans).length,RUN.done,Store.paperHistory().length]'), [0, 0, false, 1], '重新开始不丢历史');
+});
+
+await test('历史 B5：专项退出、刷新、关掉标签页后都能恢复', async () => {
+  const p = await open(PHONE);
+  const L = (await single(p)).slice(0, 5);
+  await go(p, '#/drill'); await start(p, L);
+  await click(p, '.opt'); await p.waitForSelector('.exp'); await click(p, '#next'); await at(p, 2); await click(p, '#mark');
+  await click(p, '#quit'); await p.waitForTimeout(300);
+  assert.match(p.url(), /#\/drill$/, '退出后回到来处');
+  await go(p, '#/home');
+  assert.match(await p.textContent('.last-card'), /测试练习.*做到第 2 题，已答 1\/5/s);
+  await click(p, '#resumeLast'); await p.waitForSelector('.opt');
+  assert.deepEqual(await run(p, '[RUN.idx,Object.keys(RUN.ans).length,RUN.mark[1]]'), [1, 1, 1]);
+  await click(p, '.opt'); await p.waitForSelector('.exp');
+  await p.reload({ waitUntil: 'networkidle' }); await p.waitForSelector('.exp');
+  assert.equal(await run(p, 'RUN.idx'), 1);
+  const ctx = p.context(); await p.close();             // 关标签页：sessionStorage 没了
+  const p2 = await ctx.newPage(); p2.errors = [];
+  await p2.goto(BASE + '#/history', { waitUntil: 'networkidle' });
+  assert.equal(await p2.locator('[data-go]').count(), 1);
+  await click(p2, '[data-go]'); await p2.waitForSelector('.opt');
+  assert.deepEqual(await run(p2, '[RUN.idx,Object.keys(RUN.judged).length]'), [1, 2]);
+  const p3 = await ctx.newPage(); await p3.goto(BASE + '#/run', { waitUntil: 'networkidle' }); await p3.waitForSelector('.opt');
+  assert.equal(await run(p3, 'RUN.idx'), 1, '直接打开做题地址也能接上');
+  await p3.close();
+  for (const n of [3, 4, 5]) { await click(p2, '#next'); await at(p2, n); await p2.waitForTimeout(100); await click(p2, '.opt'); await p2.waitForSelector('.exp'); }
+  await p2.waitForFunction(() => window.eval('RUN.done'));
+  assert.equal(await p2.textContent('#nextt'), '看报告');
+  assert.deepEqual(await run(p2, '[Object.keys(Runs.all()).length,Store.drillHistory().length,Store.log().length]'), [0, 1, 5]);
+  await click(p2, '#next'); await p2.waitForSelector('.rep-top');
+  assert.equal(await p2.locator('.rep-nums button').count(), 5);
+  await go(p2, '#/history'); assert.equal(await p2.locator('#doneList .hitem').count(), 1);
+  assert.equal(await run(p2, '"runs" in GhSync.localSnapshot()'), false, '未完成专项不进同步数据');
+});
+
+await test('历史 B13：错题单题重做后退出，回到错题本', async () => {
+  const p = await open(PHONE);
+  const [a] = await single(p);
+  await run(p, `getQ(${a}).then(q=>Store.markWrong(q,${a},false))`);
+  await go(p, '#/wrong'); await click(p, '[data-do]'); await p.waitForSelector('.opt'); await click(p, '#quit'); await p.waitForTimeout(300);
+  assert.match(p.url(), /#\/wrong$/);
+});
+
+await test('兼容：旧版记录能读，打开各页面后原数据一字不改', async () => {
+  const T = 1790000000000;
+  const seed = {
+    'xc.paper': { 0: oldPaper(T), 1: { ans: { 0: 'B' }, judged: {}, res: {}, qSec: { 0: 12 }, t0: T, idx: 4, done: false, ts: T } },
+    'xc.paperHistory': [{ pid: 0, title: '旧套卷', total: 129, answered: 3, correct: 2, accuracy: 2, sec: 93600, byModule: { '01': { name: '政治理论', total: 129, answered: 3, correct: 2, accuracy: 2, sec: 90 } }, ts: T },
+      { pid: 0, title: '更早的旧套卷', total: 129, answered: 3, correct: 1, accuracy: 1, sec: 5000, byModule: {}, ts: T - 9e8 }],
+    'xc.drillHistory': [{ title: '旧专项', mode: 'drill', filter: null, total: 10, correct: 6, accuracy: 60, sec: 300, ts: T }],
+    'xc.log': [{ id: 1, qid: 1, loc: 1, pick: 'A', ans: 'A', ok: true, sec: 3, m: '01', tp: '', kp: [], mode: 'drill', d: '2026-09-21', t: T, ts: T }],
+    'xc.star': { 77: { t: 5, loc: 100, m: '01' } }, 'xc.lastPaper': 1,
+    'xc.prefs': { lastPaper: { pid: 1, ts: 9 }, drill: { m: 'all', y: 2024, r: 'all', n: 30, dedupe: true, order: 'rand', ts: 9 } },
+  };
+  const p = await open(PAD_H, { seed });
+  for (const h of ['#/home', '#/papers', '#/history', '#/stats', '#/wrong', '#/drill', `#/report?h=paper&pid=0&ts=${T}`, `#/report?h=paper&pid=0&ts=${T - 9e8}`, `#/report?h=drill&ts=${T}`, '#/report?h=prog&pid=0']) await go(p, h);
+  for (const [k, v] of Object.entries(seed)) if (k !== 'xc.star') assert.deepEqual(await run(p, `JSON.parse(localStorage.getItem('${k}'))`), v, k);
+  assert.ok(await run(p, 'Store.star()[77]'), '题号对不上题库的收藏也要保留');
+  await go(p, `#/report?h=paper&pid=0&ts=${T}`);
+  assert.match(await p.textContent('.rep-top'), /1 分 30 秒/, '旧记录的 26 小时用时应换成各题之和');
+  assert.equal(await p.locator('.rep-nums .no').count(), 1, '逐题结果可由旧进度补全');
+  await go(p, `#/report?h=drill&ts=${T}`); assert.match(await p.textContent('#view'), /旧版本留下的记录/);
+  await go(p, '#/paper/1'); await click(p, '#resume'); await p.waitForSelector('.opt');
+  assert.deepEqual(await run(p, '[RUN.idx,RUN.ans[0]]'), [4, 'B']);
+  assert.deepEqual(p.errors, []);
+});
+
+await test('兼容：旧版做到一半的会话升级后能接着做', async () => {
+  const p0 = await open(); const L = (await single(p0)).slice(0, 3);
+  const ctx = p0.context(), p = await ctx.newPage(); p.errors = [];
+  await p.addInitScript(l => { if (!sessionStorage.getItem('xc.run')) sessionStorage.setItem('xc.run', JSON.stringify({ kind: 'drill', mode: 'drill', title: '旧会话', locs: l, idx: 1, ans: { 0: 'A' }, judged: { 0: true }, res: { 0: 1 }, qSec: { 0: 9 }, qShownAt: Date.now(), t0: Date.now() - 60000, paper: null, filter: null, batchRecorded: false, done: false })); }, L);
+  await p.goto(BASE + '#/run', { waitUntil: 'networkidle' }); await p.waitForSelector('.opt');
+  assert.deepEqual(await run(p, '[RUN.idx,RUN.ans[0]]'), [1, 'A']);
+  await click(p, '#quit'); await p.waitForTimeout(300);
+  assert.equal(await run(p, 'Object.values(Runs.all())[0].title'), '旧会话');
+});
+
+await test('兼容：闲置标签页关闭时，不会盖掉其他设备同步来的新进度', async () => {
+  const p = await open(PHONE);
+  await paperStart(p); await click(p, '.opt'); await p.waitForTimeout(100);
+  await p.evaluate(() => { const x = Store.paperP(); x[0] = { ...x[0], ans: { 0: 'A', 1: 'B', 2: 'C' }, idx: 2, ts: Date.now() + 5000 }; LS.set('paper', x); });
+  const before = await run(p, 'localStorage.getItem("xc.paper")');
+  await p.reload({ waitUntil: 'networkidle' }); await p.waitForSelector('.opt');
+  assert.equal(await run(p, 'localStorage.getItem("xc.paper")'), before);
+  assert.deepEqual(await run(p, '[RUN.idx,RUN.ans[2]]'), [2, 'C'], '应接着更新的那份进度');
+  // 做题途中才同步到的进度也不能被下一次作答盖掉
+  await p.evaluate(() => { const x = Store.paperP(); x[0] = { ...x[0], ans: { ...x[0].ans, 7: 'D' }, ts: Date.now() + 9000 }; LS.set('paper', x); });
+  await click(p, '.opt[data-l="A"]'); await p.waitForTimeout(100);
+  assert.deepEqual(await run(p, '[Store.paperP()[0].ans[2].includes("A"),Store.paperP()[0].ans[7]]'), [true, 'D']);
 });
 
 /* ==== 后续测试插在这里 ==== */

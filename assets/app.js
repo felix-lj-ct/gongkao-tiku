@@ -212,7 +212,7 @@ const LogBook = {
 // 首次登录时，把登录前攒在本机的记录迁移到该账号名下（仅当账号里还没有数据）
 function migrateGuestToUser(name) {
   const ns = '.u' + name;
-  for (const k of ['wrong', 'star', 'paper', 'paperHistory', 'drillHistory', 'prefs', 'lastPaper', 'deleted']) {
+  for (const k of ['wrong', 'star', 'paper', 'paperHistory', 'drillHistory', 'prefs', 'lastPaper', 'deleted', 'runs']) {
     const g = LS.getRaw('', k);
     if (g == null) continue;
     const cur = LS.getRaw(ns, k);
@@ -432,6 +432,7 @@ const Auth = {
   async logout() {
     try { await this.post('api/auth/logout', {}); } catch (e) {}
     this.user = null;
+    clearRun();
     setNs('');
     Sync.reset();
   },
@@ -1309,6 +1310,7 @@ const GhSync = {
       || curPath === '/wrong'
       || curPath === '/star'
       || curPath === '/stats'
+      || curPath === '/history'
       || curPath === '/kp'
       || curPath === '/account'
       || /^\/paper\/\d+$/.test(curPath);
@@ -1375,32 +1377,166 @@ const GhSync = {
 };
 
 /* ---------------- 会话 ---------------- */
-let RUN = null, TIMER = null;
-function saveRun() { try { sessionStorage.setItem('xc.run', JSON.stringify(RUN)); } catch (e) {} }
-function loadRun() { try { RUN = JSON.parse(sessionStorage.getItem('xc.run') || 'null'); } catch (e) { RUN = null; } }
+let RUN = null, TIMER = null, LEAVE = null;
+const RUNS_MAX = 30;
+/* 没做完的专项存在本机 runs 里（不参与云同步），退出或关掉标签页后可以接着做。
+   sessionStorage 的 xc.run 只表示「这个标签页正在做哪一份」。 */
+const Runs = {
+  all() { const r = LS.get('runs', {}); return r && typeof r === 'object' && !Array.isArray(r) ? r : {}; },
+  put(run) {
+    const all = Runs.all();
+    all[run.id] = { ...run, ts: Date.now() };
+    const old = Object.values(all).sort((a, b) => b.ts - a.ts).slice(RUNS_MAX);
+    old.forEach(x => { delete all[x.id]; });
+    LS.set('runs', all);
+  },
+  drop(id) { const all = Runs.all(); if (id in all) { delete all[id]; LS.set('runs', all); } },
+};
+const isDrill = run => run.kind !== 'paper' && run.kind !== 'review';
+function saveRun() {
+  if (!RUN) return;
+  try { sessionStorage.setItem('xc.run', JSON.stringify(RUN)); } catch (e) {}
+  if (!isDrill(RUN) || RUN.done) return;
+  if (RUN.locs.length > 1 || RUN.ans[0]) Runs.put(RUN);   // 只点开看一眼的单题不留
+}
+function clearRun() { RUN = null; try { sessionStorage.removeItem('xc.run'); } catch (e) {} }
+// 旧版会话缺字段时补齐
+function normalizeRun(run) {
+  if (!run || !Array.isArray(run.locs) || !run.locs.length) return null;
+  for (const k of ['ans', 'judged', 'res', 'qSec', 'mark']) if (!run[k] || typeof run[k] !== 'object') run[k] = {};
+  run.id = run.id || 'r' + (run.t0 || Date.now());
+  run.idx = Math.max(0, Math.min(run.locs.length - 1, Number(run.idx) || 0));
+  run.mode = run.mode || (run.kind === 'paper' ? 'paper' : 'drill');
+  if (isDrill(run) && run.batchRecorded) run.done = true;
+  return run;
+}
+function loadRun() {
+  try { RUN = normalizeRun(JSON.parse(sessionStorage.getItem('xc.run') || 'null')); } catch (e) { RUN = null; }
+  if (!RUN || RUN.kind !== 'paper' || RUN.done) return;
+  const rec = Store.paperP()[RUN.paper];     // 其他设备同步来的进度更新时，以更新的为准
+  if (rec && (rec.ts || 0) > (RUN.savedTs || 0)) RUN = normalizeRun({ ...RUN, ...progFields(rec) });
+}
 function startRun(kind, title, locs, opt = {}) {
   const now = Date.now();
-  const mode = opt.mode || (kind === 'paper' ? 'paper' : 'drill');
-  RUN = {
+  RUN = normalizeRun({
+    id: 'r' + now + Math.random().toString(36).slice(2, 6),
     kind,
-    mode,
+    mode: opt.mode || (kind === 'paper' ? 'paper' : 'drill'),
     title,
     locs,
     idx: 0,
-    ans: {},
-    judged: {},
-    res: {},
-    qSec: {},
     qShownAt: now,
     t0: now,
     paper: opt.paper ?? null,
     filter: opt.filter ?? null,
-    batchRecorded: false,
+    from: opt.from || location.hash || '#/home',   // 退出后回到哪里
     done: false,
-  };
+  });
+  saveRun(); openRun(opt.replace);
+}
+function resumeRun(id) {
+  const run = normalizeRun(Runs.all()[id]);
+  if (!run) { toast('这份练习已不在本机'); return; }
+  RUN = { ...run, qShownAt: Date.now(), from: location.hash || '#/home' };
   saveRun(); openRun();
 }
-function openRun() { if (location.hash === '#/run') nav(); else location.hash = '#/run'; }
+function openRun(replace) {
+  if (location.hash === '#/run') nav();
+  else if (replace) location.replace('#/run');   // 随机练习这类中转地址不留在返回栈里
+  else location.hash = '#/run';
+}
+const progFields = rec => ({
+  idx: rec.idx, ans: { ...rec.ans }, judged: { ...rec.judged }, res: { ...rec.res }, qSec: { ...rec.qSec }, mark: { ...rec.mark },
+  t0: rec.t0 || Date.now(), done: !!rec.done, savedTs: rec.ts || 0,
+});
+async function openPaper(pid, fresh) {
+  const p = (await D.papers()).papers[pid];
+  if (!p) return;
+  const locs = Object.values(p.m).flatMap(([st, n]) => Array.from({ length: n }, (_, i) => st + i));
+  const prog = fresh ? null : Store.paperP()[pid];
+  if (!prog) { startRun('paper', p.t, locs, { paper: pid, mode: 'paper' }); return; }
+  RUN = normalizeRun({
+    kind: 'paper', mode: 'paper', title: p.t, locs, ...progFields(prog),
+    qShownAt: Date.now(), paper: pid, filter: null, from: '#/paper/' + pid,
+  });
+  saveRun(); openRun();
+}
+const countAns = ans => Object.values(ans || {}).filter(Boolean).length;
+const sumSec = qSec => Object.values(qSec || {}).reduce((a, b) => a + (Number(b) || 0), 0);
+const usedSec = run => sumSec(run.qSec);
+// 没做完的专项和套卷，最近的在前
+async function unfinished() {
+  const { papers } = await D.papers();
+  const list = Object.values(Runs.all()).filter(x => x && Array.isArray(x.locs) && !x.done).map(x => (
+    { type: 'drill', id: x.id, title: x.title, idx: x.idx || 0, total: x.locs.length, answered: countAns(x.ans), ts: x.ts || 0 }));
+  for (const [pid, x] of Object.entries(Store.paperP())) {
+    if (!x || x.done || !papers[pid] || !countAns(x.ans)) continue;
+    list.push({ type: 'paper', id: pid, title: papers[pid].t, idx: x.idx || 0, total: papers[pid].n, answered: countAns(x.ans), ts: x.ts || 0 });
+  }
+  return list.sort((a, b) => b.ts - a.ts);
+}
+const resumeAny = (type, id) => (type === 'paper' ? openPaper(+id) : resumeRun(id));
+
+/* ---------------- 成绩 ---------------- */
+// 一次练习的成绩。前几个字段沿用旧格式；逐题数据用紧凑字符串附在后面，旧版本会忽略它们
+function resultOf(run, mods, ts) {
+  const N = run.locs.length, all = run.locs.map((_, i) => i);
+  const byModule = {};
+  all.forEach(i => {
+    const m = mods[i] || '00';
+    const b = byModule[m] = byModule[m] || { name: MNAME[m] || '其他', total: 0, answered: 0, correct: 0, accuracy: 0, sec: 0 };
+    b.total++;
+    if (run.ans[i]) b.answered++;
+    if (run.ans[i] && run.res[i] === 1) b.correct++;
+    b.sec += Number(run.qSec[i]) || 0;
+  });
+  for (const b of Object.values(byModule)) b.accuracy = pct(b.correct, b.total);
+  const answered = all.filter(i => run.ans[i]).length, correct = all.filter(i => run.ans[i] && run.res[i] === 1).length;
+  const e = { title: run.title || '', total: N, answered, correct, accuracy: pct(correct, N), sec: usedSec(run), byModule, ts };
+  e.act = e.sec;              // 有这个字段说明用时只算有效作答时间
+  e.ans = all.map(i => run.ans[i] || '').join(',');
+  e.res = all.map(i => (run.ans[i] ? (run.res[i] === 1 ? 1 : 0) : '-')).join('');
+  e.secs = all.map(i => Number(run.qSec[i]) || 0).join(',');
+  const mk = all.filter(i => run.mark[i]);
+  if (mk.length) e.mark = mk.join(',');
+  return e;
+}
+const reportHash = e => (e.pid != null ? `#/report?h=paper&pid=${e.pid}&ts=${e.ts}` : `#/report?h=drill&ts=${e.ts}`);
+// 套卷进度记录里也有逐题结果，旧版交卷的历史靠它补全
+function detailFromProg(rec, total) {
+  const all = Array.from({ length: total }, (_, i) => i), ans = rec.ans || {}, res = rec.res || {}, qSec = rec.qSec || {};
+  return {
+    ans: all.map(i => ans[i] || '').join(','),
+    res: all.map(i => (ans[i] ? (res[i] === 1 ? 1 : 0) : '-')).join(''),
+    secs: all.map(i => Number(qSec[i]) || 0).join(','),
+    mark: Object.keys(rec.mark || {}).join(','),
+  };
+}
+async function findResult(q) {
+  const ts = Number(q.get('ts')), pid = q.get('pid');
+  if (q.get('h') === 'drill') {
+    const e = Store.drillHistory().find(x => Number(x.ts) === ts);
+    return e ? { ...e } : null;
+  }
+  const { papers } = await D.papers(), p = papers[pid];
+  if (!p) return null;
+  const locs = Object.values(p.m).flatMap(([st, n]) => Array.from({ length: n }, (_, i) => st + i));
+  const rec = Store.paperP()[pid];
+  const e = Store.paperHistory().find(x => String(x.pid) === pid && Number(x.ts) === ts);
+  if (e) {
+    const same = rec && rec.done && Math.abs((rec.ts || 0) - ts) < 300000;
+    return { ...e, locs, ...(e.ans == null && same ? detailFromProg(rec, p.n) : {}) };
+  }
+  if (!rec || !rec.done) return null;
+  const mods = await modsOf(locs);
+  const run = normalizeRun({ kind: 'paper', title: p.t, locs, ans: { ...rec.ans }, res: { ...rec.res }, qSec: { ...rec.qSec }, mark: { ...rec.mark } });
+  return { ...resultOf(run, mods, rec.ts || 0), pid: +pid, locs };
+}
+// 旧版套卷的 sec 含离开时间，改用各题用时之和
+const resultSec = e => (e.act != null ? e.act : (e.byModule ? Object.values(e.byModule).reduce((a, b) => a + (Number(b.sec) || 0), 0) : Number(e.sec) || 0));
+const answeredOf = e => (e.answered != null ? e.answered : e.total);
+const secText = s => (s >= 3600 ? Math.floor(s / 3600) + ' 小时 ' : '') + (s >= 60 ? Math.floor(s % 3600 / 60) + ' 分 ' : '') + Math.round(s % 60) + ' 秒';
+const dateText = ts => (ts ? new Date(ts).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false, ...(new Date(ts).getFullYear() !== new Date().getFullYear() ? { year: 'numeric' } : {}) }) : '时间未知');
 
 /* ---------------- iPad 页面直接画布 + 白纸草稿 ---------------- */
 const Scratchpad = {
@@ -2097,6 +2233,7 @@ async function render(fn, m, query) {
   if (TIMER) { clearInterval(TIMER); TIMER = null; }
   document.onkeydown = null;
   const path = (location.hash.slice(1) || '/home').split('?')[0];
+  if (LEAVE) { const f = LEAVE; LEAVE = null; f(); }   // 离开做题页前存好进度
   closeLayers();
   Scratchpad.unmount();
   document.body.classList.toggle('run-mode', path === '/run');
@@ -2120,7 +2257,7 @@ function syncNav() {
   const p = (location.hash.slice(1) || '/home').split('?')[0];
   $$('#nav a').forEach(a => {
     const r = a.dataset.r;
-    a.classList.toggle('on', p === '/' + r || (r === 'papers' && p.startsWith('/paper')));
+    a.classList.toggle('on', p === '/' + r || (r === 'papers' && p.startsWith('/paper')) || (r === 'history' && p === '/report'));
   });
   const w = Object.keys(Store.wrong()).length, s = Object.keys(Store.star()).length;
   $('#nWrong').textContent = w || ''; $('#nStar').textContent = s || '';
@@ -2209,9 +2346,7 @@ route(/^\/home$/, async v => {
   const ok = lg.filter(x => x.ok).length;
   const w = Object.keys(Store.wrong()).length;
   const maxQ = Math.max(...meta.mods.map(x => x.q));
-  const lastPref = Store.prefs().lastPaper;
-  const last = lastPref && lastPref.pid != null ? lastPref.pid : LS.get('lastPaper', null);
-  const pIdx = last != null ? papers.papers[last] : null;
+  const last = (await unfinished())[0];
 
   v.innerHTML = `
   <div class="hero">
@@ -2224,10 +2359,16 @@ route(/^\/home$/, async v => {
       <div><b>${streakDays()}</b><span>连续打卡（天）</span></div>
     </div>
     <div class="cta">
-      ${pIdx ? `<a class="btn" href="#/paper/${pIdx.i}">继续上次</a>` : ''}
       <a class="btn" href="#/random?n=10">随机 10 题</a>
       <a class="btn solid" href="#/drill">开始专项练习</a>
     </div>
+  </div>
+
+  <div class="card last-card">
+    ${last ? `<div class="lc-t"><span>继续上次 · ${dateText(last.ts)}</span><b>${esc(last.title)}</b>
+      <em>做到第 ${last.idx + 1} 题，已答 ${last.answered}/${last.total}</em></div>
+      <button class="btn primary" id="resumeLast">继续做题</button>` : '<div class="lc-t"><span>没有未完成的练习</span></div>'}
+    <a class="btn" href="#/history">练习历史</a>
   </div>
 
   <div class="sec-title"><h3>六大模块</h3><span>点开按模块抽题</span></div>
@@ -2245,7 +2386,7 @@ route(/^\/home$/, async v => {
 
   <div class="sec-title"><h3>三种刷题方式</h3><span>对应三种复习目标</span></div>
   <div class="grid g3">
-    ${wayCard('套卷模考', '按真实试卷顺序做，交卷后统一判分，最接近考场状态。', '#/papers', '选择试卷')}
+    ${wayCard('套卷模考', '按真实试卷顺序做，交卷后统一判分并给出分模块成绩，最接近考场状态。', '#/papers', '选择试卷')}
     ${wayCard('专项突破', '锁定模块 / 题型 / 考点，即时判分，专治薄弱环节。', '#/drill', '配置练习')}
     ${wayCard('错题复盘', w ? `当前有 ${w} 道错题待消灭，重做答对即移出。` : '做错的题自动进错题本，答对即移出。', '#/wrong', '打开错题本')}
   </div>
@@ -2258,6 +2399,7 @@ route(/^\/home$/, async v => {
     </div>`).join('')}
   </div>`;
 
+  if (last) $('#resumeLast').onclick = () => resumeAny(last.type, last.id);
   $$('.mod-card', v).forEach(el => el.onclick = () => location.hash = '#/drill?m=' + el.dataset.mod);
   $$('.kpitem', v).forEach(el => el.onclick = () => {
     const [m, k] = el.dataset.kp.split('|');
@@ -2280,12 +2422,13 @@ route(/^\/papers$/, async (v, m, q) => {
     const arr = P.filter(p => (fy === 'all' || p.y == fy) && (fr === 'all' || p.r === fr));
     $('#plist').innerHTML = arr.length ? arr.map(p => {
       const pr = prog[p.i], done = pr && pr.done;
-      const dn = pr ? Object.values(pr.ans || {}).filter(Boolean).length : 0;
+      const dn = pr ? countAns(pr.ans) : 0;
+      const right = pr ? Object.values(pr.res || {}).filter(x => x === 1).length : 0;
       return `<div class="pitem ${done ? 'done' : ''}" data-i="${p.i}">
         <div class="yr">${p.y}</div>
         <div class="tt"><b>${esc(p.t)}</b><span>${esc(p.r)} · ${p.n} 题 · ${Object.keys(p.m).length} 个模块</span></div>
         <div class="mods">${Object.keys(p.m).map(c => `<i>${MNAME[c].slice(0, 2)}</i>`).join('')}</div>
-        <div class="go">${pr ? (done ? '已做 ' + pct(dn, p.n) + '%' : '继续 ' + pct(dn, p.n) + '%') : '开始 →'}</div>
+        <div class="go">${done ? `已交卷 · 答对 ${right}/${p.n}` : dn ? `进度 ${dn}/${p.n}` : '开始 →'}</div>
       </div>`;
     }).join('') : '<div class="empty"><p>这个筛选下没有试卷</p></div>';
     $('#cnt').textContent = `共 ${arr.length} 套`;
@@ -2321,23 +2464,26 @@ route(/^\/paper\/(\d+)$/, async (v, m) => {
   if (!p) { location.hash = '#/papers'; return; }
   Store.setPref('lastPaper', idx);
   const prog = Store.paperP()[idx];
-  const answered = prog ? Object.values(prog.ans || {}).filter(Boolean).length : 0;
-  const allLocs = () => Object.keys(p.m).reduce((a, c) => { const [st, n] = p.m[c]; for (let i = 0; i < n; i++) a.push(st + i); return a; }, []);
+  const answered = prog ? countAns(prog.ans) : 0;
+  const right = prog ? Object.values(prog.res || {}).filter(x => x === 1).length : 0;
+  const past = Store.paperHistory().filter(x => String(x.pid) === String(idx)).sort((a, b) => b.ts - a.ts);
 
   v.innerHTML = `
   <div class="pbar"><a class="btn ghost sm" href="#/papers">← 返回</a>
     <div class="ttl">${esc(p.t)}</div><div class="spacer"></div>
-    <div class="meta">${p.y} · ${esc(p.r)} · ${p.n} 题</div></div>
+    <div class="meta p-meta">${p.y} · ${esc(p.r)} · ${p.n} 题</div></div>
 
-  ${prog ? `<div class="card result" style="gap:18px">
-    <div><div class="score">${pct(answered, p.n)}<small>%</small></div><span class="muted" style="font-size:12px">已作答 ${answered}/${p.n}</span></div>
+  ${prog && (answered || prog.done) ? `<div class="card result">
+    ${prog.done ? `<div class="big-res"><b>${right}</b><span>/ ${p.n} 题答对</span></div>
     <div class="cells">
-      <div><b>${prog.done ? '已交卷' : '进行中'}</b><span>状态</span></div>
-      <div><b>${prog.ts ? new Date(prog.ts).toLocaleDateString('zh-CN') : '—'}</b><span>最近作答</span></div>
-    </div>
+      <div><b>${answered ? pct(right, answered) + '%' : '—'}</b><span>已答题正确率</span></div>
+      <div><b>${answered}/${p.n}</b><span>已作答</span></div>
+      <div><b>${dateText(prog.ts)}</b><span>交卷时间</span></div>
+    </div>` : `<div class="big-res"><b>${answered}</b><span>/ ${p.n} 题已作答，还没交卷</span></div>
+    <div class="cells"><div><b>${dateText(prog.ts)}</b><span>最近作答</span></div></div>`}
     <div class="spacer"></div>
     <div class="row">
-      <button class="btn primary" id="resume">${prog.done ? '重看解析' : '继续做题'}</button>
+      ${prog.done ? '<button class="btn primary" id="report">查看报告</button>' : '<button class="btn primary" id="resume">继续做题</button>'}
       <button class="btn" id="restart">重新开始</button>
     </div>
   </div>` : ''}
@@ -2347,36 +2493,35 @@ route(/^\/paper\/(\d+)$/, async (v, m) => {
     <div class="card" style="padding:16px 18px;display:flex;align-items:center;gap:14px;cursor:pointer" id="all">
       <div style="flex:0 0 30px;height:30px;border-radius:9px;background:var(--accent-soft);color:var(--accent);display:grid;place-items:center;font-weight:700">整</div>
       <div style="flex:1"><b style="font-size:14.5px">整卷练习</b><div class="muted" style="font-size:12px">全部 ${p.n} 题，交卷后统一判分</div></div>
-      <span class="btn sm primary">开始</span>
+      <span class="btn sm primary">${prog && prog.done ? '再做一次' : answered ? '继续' : '开始'}</span>
     </div>
     ${Object.entries(p.m).map(([c, [st, n]]) => `<div class="card" style="padding:14px 18px;display:flex;align-items:center;gap:14px;cursor:pointer" data-c="${c}">
       <div style="flex:0 0 30px;height:30px;border-radius:9px;background:${MCOLOR[c]}1a;color:${MCOLOR[c]};display:grid;place-items:center;font-weight:700">${MNAME[c].slice(0, 1)}</div>
       <div style="flex:1"><b style="font-size:14px">${MNAME[c]}</b><div class="muted" style="font-size:12px">${n} 题</div></div>
       <span class="btn sm">练习</span>
     </div>`).join('')}
-  </div>`;
+  </div>
+  ${past.length ? `<div class="sec-title"><h3>历次成绩</h3><span>共 ${past.length} 次</span></div><div class="hlist">${past.map(histRow).join('')}</div>` : ''}`;
 
-  const beginPaper = () => {
-    const locs = allLocs();
-    if (prog) {
-      const now = Date.now();
-      RUN = { kind: 'paper', mode: 'paper', title: p.t, locs, idx: prog.idx || 0, ans: prog.ans || {}, judged: prog.judged || {}, res: prog.res || {}, qSec: prog.qSec ? { ...prog.qSec } : {}, mark: prog.mark || {}, qShownAt: now, t0: prog.t0 || now, paper: idx, filter: null, batchRecorded: false, done: !!prog.done };
-      saveRun(); location.hash = '#/run';
-    } else startRun('paper', p.t, locs, { paper: idx, mode: 'paper' });
+  const restart = async () => {
+    const r = await ask('重新做这套卷？', prog.done ? '之前的成绩会保留在练习历史里。' : `已答的 ${answered} 题会清空，错题本和作答记录不受影响。`,
+      [['', '取消'], ['ok', '重新开始', 'primary']]);
+    if (r !== 'ok') return;
+    // 写一份新的空进度，而不是删除：删除会在下次同步时被云端旧进度盖回来
+    const pp = Store.paperP(), now = Date.now();
+    pp[idx] = { ans: {}, judged: {}, res: {}, qSec: {}, mark: {}, t0: now, idx: 0, done: false, ts: now };
+    LS.set('paper', pp); Sync.touch();
+    openPaper(idx, true);
   };
-  $('#all').onclick = beginPaper;
+  $('#all').onclick = () => (prog && prog.done ? restart() : openPaper(idx));
   $$('[data-c]', v).forEach(el => el.onclick = () => {
     const c = el.dataset.c, [st, n] = p.m[c];
     const locs = []; for (let i = 0; i < n; i++) locs.push(st + i);
     startRun('part', p.t + ' · ' + MNAME[c], locs, { paper: idx, mode: 'drill' });
   });
-  if (prog) {
-    $('#resume').onclick = beginPaper;
-    $('#restart').onclick = () => {
-      const pp = Store.paperP(); delete pp[idx]; LS.set('paper', pp); Sync.touch();
-      startRun('paper', p.t, allLocs(), { paper: idx, mode: 'paper' });
-    };
-  }
+  if ($('#resume')) $('#resume').onclick = () => openPaper(idx);
+  if ($('#report')) $('#report').onclick = () => { location.hash = past[0] && Math.abs(past[0].ts - prog.ts) < 300000 ? reportHash(past[0]) : `#/report?h=prog&pid=${idx}`; };
+  if ($('#restart')) $('#restart').onclick = restart;
 });
 
 /* ---------------- 专项练习 ---------------- */
@@ -3120,6 +3265,7 @@ route(/^\/stats$/, async v => {
     }).join('')}
   </div>
   <div class="row" style="margin-top:20px">
+    <a class="btn" href="#/history">练习历史</a>
     <button class="btn" id="exp">导出学习记录</button>
     <button class="btn ghost" id="reset">清空全部记录</button>
   </div>`;
@@ -3131,7 +3277,8 @@ route(/^\/stats$/, async v => {
   $('#reset').onclick = () => {
     if (!confirm('将清空本机作答记录、错题本、收藏，确定？（不会删除 GitHub 云端历史）')) return;
     LogBook.clear();
-    ['wrong', 'star', 'paper', 'paperHistory', 'drillHistory', 'prefs', 'lastPaper', 'deleted'].forEach(k => LS.del(k));
+    ['wrong', 'star', 'paper', 'paperHistory', 'drillHistory', 'prefs', 'lastPaper', 'deleted', 'runs'].forEach(k => LS.del(k));
+    clearRun();
     Sync.touch();
     nav();
   };
@@ -3207,12 +3354,19 @@ function wrapWide(root) {
 
 route(/^\/run$/, async v => {
   if (!RUN) loadRun();
-  if (!RUN || !RUN.locs.length) { location.hash = '#/home'; return; }
+  if (!RUN) {      // 新标签页直接打开做题地址：接着做最近那份
+    const last = (await unfinished())[0];
+    if (!last) { location.replace('#/home'); return; }
+    if (last.type === 'paper') { await openPaper(+last.id); return; }
+    RUN = { ...normalizeRun(Runs.all()[last.id]), qShownAt: Date.now() };
+    saveRun();
+  }
   const total = RUN.locs.length;
   const isPaper = RUN.kind === 'paper';
   const runMode = RUN.mode || (isPaper ? 'paper' : 'drill');
+  const isReview = RUN.kind === 'review';
   const instant = !isPaper;   // 整卷模式交卷前不判分
-  for (const k of ['ans', 'judged', 'res', 'qSec', 'mark']) if (!RUN[k]) RUN[k] = {};
+  const no = i => (RUN.nos ? RUN.nos[i] : i + 1);   // 只看错题时仍显示原题号
   if (!RUN.qShownAt) RUN.qShownAt = Date.now();
 
   function flushQTime(idx) {
@@ -3228,7 +3382,7 @@ route(/^\/run$/, async v => {
     <header class="rtop">
       <button class="rbtn" id="quit" aria-label="退出练习">← 退出</button>
       <div class="rtitle"><b>${esc(RUN.title)}</b><span id="pos">1/${total}</span></div>
-      <span class="timer" id="timer">0:00</span>
+      <span class="timer" id="timer">${isReview ? '解析' : '0:00'}</span>
       <button class="rbtn" id="star">☆ 收藏</button>
     </header>
     <div class="rprog"><i id="pbar"></i></div>
@@ -3248,20 +3402,31 @@ route(/^\/run$/, async v => {
   const pane = $('#rq'), matPane = $('#rmat'), main = $('#rmain'), box = $('#qbox');
 
   const tick = () => { const t = $('#timer'); if (t) t.textContent = hhmmss(Date.now() - RUN.t0); };
-  tick(); TIMER = setInterval(tick, 1000);
+  if (!isReview) { tick(); TIMER = setInterval(tick, 1000); }
 
-  $('#quit').onclick = () => {
-    const back = isPaper && RUN.paper != null ? '#/paper/' + RUN.paper : '#/home';
-    if (isPaper && !RUN.done) savePaperProgress();
-    RUN = null; sessionStorage.removeItem('xc.run'); location.hash = back;
+  // 返回、关闭标签页、切到别的页面，都先存进度
+  LEAVE = () => {
+    if (RUN && !isReview && !RUN.done) { flushQTime(RUN.idx); saveRun(); if (isPaper) keepPaperTime(); }
   };
+  $('#quit').onclick = () => {
+    const back = RUN.from && RUN.from !== '#/run' ? RUN.from : '#/home', keep = !RUN.done && countAns(RUN.ans) > 0;
+    LEAVE(); LEAVE = null;
+    clearRun(); location.hash = back;
+    if (keep) toast('进度已保存，可从首页继续');
+  };
+  const verb = isPaper ? '交卷' : '结束练习';
   async function submit() {
+    if (RUN.done) { showReport(); return; }
     const un = RUN.locs.filter((_, i) => !RUN.ans[i]).length;
-    const r = await ask(un ? `还有 ${un} 题没做，确定交卷？` : '确定交卷？', un ? '没做的题不计入错题本，交卷后可在解析里查看。' : '',
-      [['', '继续做题'], ['ok', '交卷', 'primary']]);
+    const r = await ask(un ? `还有 ${un} 题没做，确定${verb}？` : `确定${verb}？`, un ? '没做的题不计入错题本，之后可在解析里查看。' : '',
+      [['', '继续做题'], ['ok', verb, 'primary']]);
     if (r !== 'ok' || !RUN) return;
-    judgeAll();
+    if (await finish()) showReport();
   }
+  const showReport = () => {
+    const to = RUN.report || '#/history';
+    LEAVE = null; clearRun(); location.replace(to);
+  };
 
   /* ---- 画题 ---- */
   let cur = null;          // 屏幕上这道题 { i, q }；新题到位前为 null，旧题不能再作答
@@ -3280,7 +3445,7 @@ route(/^\/run$/, async v => {
     box.classList.remove('loading');
     if (!q) {
       shown = -1;
-      box.innerHTML = `<div class="empty"><p>第 ${i + 1} 题加载失败，请检查网络</p><button class="btn primary" id="retry">重试</button></div>`;
+      box.innerHTML = `<div class="empty"><p>第 ${no(i)} 题加载失败，请检查网络</p><button class="btn primary" id="retry">重试</button></div>`;
       $('#retry').onclick = () => draw();
       return;
     }
@@ -3304,7 +3469,7 @@ route(/^\/run$/, async v => {
     }
     box.innerHTML = `<div class="qcard">
       <div class="qhead">
-        <span class="no">第 ${i + 1} 题</span>
+        <span class="no">第 ${no(i)} 题</span>
         <span class="tag blue">${MNAME[q.m]}</span>
         <span class="tag">${esc(q.t)}</span>
         ${q.k && q.k !== q.t ? `<span class="tag">${esc(q.k)}</span>` : ''}
@@ -3402,7 +3567,7 @@ route(/^\/run$/, async v => {
     const okb = $('#ok');
     if (okb) { okb.textContent = RUN.ans[i] ? `确认答案（${RUN.ans[i]}）` : '确认答案'; okb.disabled = !RUN.ans[i]; }
     drawBars();
-    if (isPaper) savePaperProgress();
+    if (isPaper) { savePaperProgress(); saveRun(); }
   }
 
   function judge(i, q) {
@@ -3416,97 +3581,65 @@ route(/^\/run$/, async v => {
     Store.addLog(buildLogEntry(q, RUN.locs[i], sel, ok, sec, runMode, RUN.paper, Date.now()));
     const removed = Store.markWrong(q, RUN.locs[i], ok);
     if (ok && removed) toast('答对了，已移出错题本');
-    saveRun(); syncNav(); draw().then(revealExp);
     const allJudged = RUN.locs.every((_, idx) => !!RUN.judged[idx]);
-    if (allJudged && !RUN.batchRecorded) {
-      RUN.batchRecorded = true;
+    saveRun(); syncNav(); draw().then(revealExp);
+    GhSync.noteAnswered(false);
+    if (allJudged) finish().then(done => { if (done && RUN) { drawBars(); toast('全部做完，可以查看报告了'); } });
+  }
+
+  // 交卷 / 结束：判掉还没判的、写作答记录和错题本、记入历史。成功返回 true；重复调用无副作用
+  let finishing = false;
+  async function finish() {
+    const run = RUN;
+    if (run.done || finishing) return false;
+    finishing = true;
+    try {
+      flushQTime(run.idx);
+      const todo = run.locs.map((_, i) => i).filter(i => !run.judged[i] && run.ans[i]);
+      const [qs, mods] = await Promise.all([getQs(todo.map(i => run.locs[i])), modsOf(run.locs)]);
       const now = Date.now();
-      const correctCnt = RUN.locs.filter((_, idx) => RUN.res[idx] === 1).length;
-      const batchSec = Object.values(RUN.qSec || {}).reduce((a, b) => a + (Number(b) || 0), 0);
-      Store.addDrillHistory({
-        title: RUN.title || '',
-        mode: runMode,
-        filter: RUN.filter || null,
-        total: RUN.locs.length,
-        correct: correctCnt,
-        accuracy: pct(correctCnt, RUN.locs.length),
-        sec: batchSec,
-        ts: now,
-      });
-      saveRun();
+      Store.addLogs(todo.map((i, k) => {
+        const q = qs[k], ok = run.ans[i] === q.a;
+        run.res[i] = ok ? 1 : 0;
+        return buildLogEntry(q, run.locs[i], run.ans[i], ok, run.qSec[i], runMode, run.paper, now + k);
+      }));
+      todo.forEach((i, k) => Store.markWrong(qs[k], run.locs[i], run.res[i] === 1));
+      run.locs.forEach((_, i) => { run.judged[i] = true; });
+      const e = resultOf(run, mods, now);
+      if (isPaper) Store.addPaperHistory({ pid: run.paper, ...e });
+      else { Store.addDrillHistory({ mode: runMode, filter: run.filter || null, ...e, locs: run.locs }); Runs.drop(run.id); }
+      run.done = true;
+      run.report = reportHash(isPaper ? { pid: run.paper, ts: now } : { ts: now });
+      if (isPaper) savePaperProgress(run, now);
+      saveRun(); syncNav();
+      if (isPaper) GhSync.scheduleAutoSync('paper_submit', { immediate: true });
+      else GhSync.noteAnswered(true);
+      return true;
+    } catch (e) {
+      console.error(e);
+      toast(`${verb}失败，请检查网络后再试，作答已保存`);
+      return false;
+    } finally { finishing = false; }
+  }
+
+  const paperRec = (run, ts) => ({ ans: run.ans, judged: run.judged, res: run.res, qSec: run.qSec, mark: run.mark, t0: run.t0, idx: run.idx, done: run.done, ts });
+  function savePaperProgress(run = RUN, ts = Date.now()) {
+    if (run.paper == null) return;
+    const p = Store.paperP(), rec = p[run.paper];
+    if (rec && !rec.done && !run.done && (rec.ts || 0) > (run.savedTs || 0)) {   // 做题途中同步来了更新的进度：两边都留
+      for (const k of ['ans', 'qSec', 'mark']) run[k] = { ...rec[k], ...run[k] };
     }
-    GhSync.noteAnswered(allJudged);
-  }
-
-  function judgeAll() {
-    if (RUN.done) return;
-    flushQTime(RUN.idx);
-    const now = Date.now();
-    const totalSec = Math.max(0, Math.round((now - (RUN.t0 || now)) / 1000));
-    getQs(RUN.locs).then(qs => {
-      if (RUN.done) return;
-      let answered = 0, correct = 0;
-      const byMod = {};
-      qs.forEach((q, i) => {
-        const sel = RUN.ans[i] || '';
-        const qSec = Math.max(0, Math.min(MAX_Q_SEC, RUN.qSec[i] || 0));
-        if (!byMod[q.m]) byMod[q.m] = { name: MNAME[q.m] || q.m, total: 0, answered: 0, correct: 0, sec: 0 };
-        byMod[q.m].total++;
-        byMod[q.m].sec += qSec;
-        if (!RUN.judged[i]) {
-          RUN.judged[i] = true;
-          if (sel) {
-            const ok = sel === q.a;
-            RUN.res[i] = ok ? 1 : 0;
-            Store.addLog(buildLogEntry(q, RUN.locs[i], sel, ok, qSec, 'paper', RUN.paper, now + i));
-            Store.markWrong(q, RUN.locs[i], ok);
-          }
-        }
-        if (sel) {
-          answered++;
-          byMod[q.m].answered++;
-          if (sel === q.a) {
-            correct++;
-            byMod[q.m].correct++;
-          }
-        }
-      });
-      const modSummary = {};
-      for (const [m, st] of Object.entries(byMod)) {
-        modSummary[m] = {
-          name: st.name,
-          total: st.total,
-          answered: st.answered,
-          correct: st.correct,
-          accuracy: pct(st.correct, st.total),
-          sec: st.sec,
-        };
-      }
-      if (RUN.paper != null) {
-        Store.addPaperHistory({
-          pid: RUN.paper,
-          title: RUN.title || '',
-          total: qs.length,
-          answered,
-          correct,
-          accuracy: pct(correct, qs.length),
-          sec: totalSec,
-          byModule: modSummary,
-          ts: now,
-        });
-      }
-      RUN.done = true;
-      saveRun(); savePaperProgress(); syncNav(); draw();
-      GhSync.scheduleAutoSync('paper_submit', { immediate: true });
-    });
-  }
-
-  function savePaperProgress() {
-    if (RUN.paper == null) return;
-    const p = Store.paperP();
-    p[RUN.paper] = { ans: RUN.ans, judged: RUN.judged, res: RUN.res, qSec: RUN.qSec || {}, mark: RUN.mark || {}, t0: RUN.t0 || Date.now(), idx: RUN.idx, done: RUN.done, ts: Date.now() };
+    p[run.paper] = paperRec(run, ts);
+    run.savedTs = ts;
     LS.set('paper', p);
     Sync.touch();
+  }
+  // 只补记用时：不改时间戳、不触发同步，免得一个闲置的标签页关闭时盖掉其他设备更新的进度
+  function keepPaperTime() {
+    const p = Store.paperP(), rec = p[RUN.paper];
+    if (!rec || rec.done || rec.ts !== RUN.savedTs) return;
+    p[RUN.paper] = paperRec(RUN, rec.ts);
+    LS.set('paper', p);
   }
 
   /* ---- 顶栏、底栏、答题卡 ---- */
@@ -3516,10 +3649,10 @@ route(/^\/run$/, async v => {
     $('#pbar').style.width = (answered / total * 100).toFixed(1) + '%';
     $('#cardn').textContent = `答题卡 ${answered}/${total}`;
     $('#prev').disabled = i === 0;
-    const last = i === total - 1, canSubmit = isPaper && !RUN.done;
-    $('#next').disabled = last && !canSubmit;
-    $('#next').classList.toggle('strong', last && canSubmit);
-    $('#nextt').textContent = last && canSubmit ? '交卷' : '下一题';
+    const last = i === total - 1;
+    $('#next').disabled = last && isReview;
+    $('#next').classList.toggle('strong', last && !isReview);
+    $('#nextt').textContent = !last || isReview ? '下一题' : RUN.done ? '看报告' : verb;
     $('#mark').setAttribute('aria-pressed', !!RUN.mark[i]);
     $('#mark span').textContent = RUN.mark[i] ? '已存疑' : '存疑';
     const on = !!(cur && Store.star()[cur.q.id]);
@@ -3554,13 +3687,13 @@ route(/^\/run$/, async v => {
             <div class="nums">${show.map(i => {
               const st = RUN.res[i] === 1 ? 'ok' : isBad(i) ? 'no' : RUN.ans[i] ? 'done' : '';
               const lbl = { ok: '答对', no: '答错', done: '已答', '': '未答' }[st];
-              return `<button class="${st} ${i === RUN.idx ? 'cur' : ''} ${RUN.mark[i] ? 'mk' : ''}" data-i="${i}" aria-label="第 ${i + 1} 题，${lbl}${RUN.mark[i] ? '，存疑' : ''}">${i + 1}</button>`;
+              return `<button class="${st} ${i === RUN.idx ? 'cur' : ''} ${RUN.mark[i] ? 'mk' : ''}" data-i="${i}" aria-label="第 ${no(i)} 题，${lbl}${RUN.mark[i] ? '，存疑' : ''}">${no(i)}</button>`;
             }).join('')}</div>` : '';
           }).join('') : `<p class="muted sh-none">${filter === 'mark' ? '没有标记存疑的题' : filter === 'un' ? '全部做完了' : '没有答错的题'}</p>`}
         </div>
         <div class="sh-foot">
           <span class="legend"><i class="done"></i>已答<i class="ok"></i>答对<i class="no"></i>答错<i class="mk"></i>存疑</span>
-          ${isPaper && !RUN.done ? '<button class="btn primary" data-submit>交卷</button>' : ''}
+          ${isReview ? '' : `<button class="btn primary" data-submit>${RUN.done ? '查看报告' : verb}</button>`}
         </div>`;
     };
     render();
@@ -3580,11 +3713,11 @@ route(/^\/run$/, async v => {
     flushQTime(RUN.idx);
     RUN.idx = i;
     RUN.qShownAt = Date.now();
-    saveRun();
     if (isPaper) savePaperProgress();
+    saveRun();
     draw();
   }
-  const next = () => { if (RUN.idx < total - 1) go(RUN.idx + 1); else if (isPaper && !RUN.done) submit(); };
+  const next = () => { if (RUN.idx < total - 1) go(RUN.idx + 1); else if (!isReview) submit(); };
 
   $('#prev').onclick = () => go(RUN.idx - 1);
   $('#next').onclick = next;
@@ -3593,8 +3726,8 @@ route(/^\/run$/, async v => {
   $('#mark').onclick = () => {
     const i = RUN.idx;
     RUN.mark[i] ? delete RUN.mark[i] : RUN.mark[i] = 1;
-    saveRun(); drawBars();
     if (isPaper) savePaperProgress();
+    saveRun(); drawBars();
   };
   $('#star').onclick = () => {
     if (!cur) return;
@@ -3669,7 +3802,7 @@ route(/^\/run$/, async v => {
     if (!s || Scratchpad.busyWriting() || !getSelection().isCollapsed) return;
     const t = e.changedTouches[0], dx = t.clientX - s.x, dy = t.clientY - s.y;
     if (Date.now() - s.t > 700 || Math.abs(dx) < 60 || Math.abs(dx) < 2 * Math.abs(dy)) return;
-    if (dx < 0) next(); else go(RUN.idx - 1);
+    go(RUN.idx + (dx < 0 ? 1 : -1));
   }, { passive: true });
 
   document.onkeydown = e => {
@@ -3690,6 +3823,98 @@ route(/^\/run$/, async v => {
   await draw();
 });
 
+/* ---------------- 成绩报告 ---------------- */
+function openReview(e, idxs, at) {
+  const ans = e.ans.split(','), secs = (e.secs || '').split(','), mk = new Set((e.mark || '').split(',').filter(Boolean).map(Number));
+  const pick = fn => Object.fromEntries(idxs.map((i, k) => [k, fn(i)]).filter(x => x[1] != null && x[1] !== ''));
+  RUN = normalizeRun({
+    kind: 'review', mode: 'review', title: e.title, locs: idxs.map(i => e.locs[i]), nos: idxs.map(i => i + 1),
+    idx: Math.max(0, idxs.indexOf(at)), done: true, from: location.hash,
+    ans: pick(i => ans[i]), res: pick(i => (e.res[i] === '-' ? null : Number(e.res[i]))), judged: pick(() => true),
+    qSec: pick(i => Number(secs[i]) || null), mark: pick(i => (mk.has(i) ? 1 : null)),
+  });
+  saveRun(); openRun();
+}
+route(/^\/report$/, async (v, m, q) => {
+  const e = await findResult(q);
+  if (!e) { v.innerHTML = '<div class="empty"><p>没有找到这次练习的成绩</p><a class="btn primary" href="#/history">练习历史</a></div>'; return; }
+  const full = !!(e.locs && e.ans != null && e.res), all = full ? e.locs.map((_, i) => i) : [];
+  const bad = all.filter(i => e.res[i] === '0'), un = all.filter(i => e.res[i] === '-');
+  const answered = answeredOf(e), left = e.total - answered, sec = resultSec(e);
+  const mods = Object.entries(e.byModule || {}).sort((a, b) => a[0].localeCompare(b[0]));
+  const gm = full ? await modsOf(e.locs) : [];
+  const back = e.pid != null ? '#/paper/' + e.pid : e.mode === 'wrong' ? '#/wrong' : '#/history';
+  v.innerHTML = `
+  <div class="pbar"><a class="btn ghost sm" href="${back}">← ${e.pid != null ? '返回试卷' : e.mode === 'wrong' ? '返回错题本' : '练习历史'}</a>
+    <div class="ttl">${esc(e.title)}</div><div class="spacer"></div><div class="meta">${dateText(e.ts)}</div></div>
+  <div class="card rep-top">
+    <div class="big-res"><b>${e.correct}</b><span>/ ${e.total} 题答对</span></div>
+    <div class="cells">
+      <div><b id="repAcc">${answered ? pct(e.correct, answered) + '%' : '—'}</b><span>正确率（只算已答的 ${answered} 题）</span></div>
+      <div><b>${left}</b><span>未答</span></div>
+      <div><b>${sec ? secText(sec) : '—'}</b><span>用时</span></div>
+      <div><b>${sec && answered ? Math.round(sec / answered) + ' 秒' : '—'}</b><span>平均每题</span></div>
+    </div>
+    ${full ? `<div class="row rep-acts">
+      <button class="btn primary" id="vBad" ${bad.length ? '' : 'disabled'}>只看错题（${bad.length}）</button>
+      <button class="btn" id="vAll">全部解析</button>
+      ${un.length ? `<button class="btn" id="vUn">未答题（${un.length}）</button>` : ''}
+    </div>` : ''}
+  </div>
+  ${mods.length ? `<div class="sec-title"><h3>分模块成绩</h3><span>正确率按已答的题计算</span></div>
+  <div class="card tbl"><table>
+    <thead><tr><th>模块</th><th>答对/题数</th><th>未答</th><th>正确率</th><th>用时</th></tr></thead>
+    <tbody>${mods.map(([c, b]) => {
+      const a = b.answered ?? b.total;
+      return `<tr><td><i style="background:${MCOLOR[c] || '#8d97a6'}"></i>${esc(b.name || MNAME[c] || c)}</td><td>${b.correct}/${b.total}</td><td>${b.total - a || '—'}</td><td>${a ? pct(b.correct, a) + '%' : '—'}</td><td>${b.sec ? hhmmss(b.sec * 1000) : '—'}</td></tr>`;
+    }).join('')}</tbody>
+  </table></div>` : ''}
+  ${full ? `<div class="sec-title"><h3>逐题结果</h3><span class="legend"><i class="ok"></i>答对<i class="no"></i>答错<i class="un"></i>未答</span></div>
+  <div class="card rep-nums">${[...new Set(gm)].map(c => `<h5>${esc(MNAME[c] || '题目')}</h5><div class="nums">${all.filter(i => gm[i] === c).map(i => {
+    const st = { 1: ['ok', '答对'], 0: ['no', '答错'], '-': ['', '未答'] }[e.res[i]];
+    return `<button class="${st[0]}" data-i="${i}" aria-label="第 ${i + 1} 题，${st[1]}">${i + 1}</button>`;
+  }).join('')}</div>`).join('')}</div>`
+    : '<div class="card rep-none">这是旧版本留下的记录，当时没有保存逐题答案，所以只能看总成绩。</div>'}`;
+  if (!full) return;
+  $('#vBad').onclick = () => openReview(e, bad);
+  $('#vAll').onclick = () => openReview(e, all);
+  if ($('#vUn')) $('#vUn').onclick = () => openReview(e, un);
+  $('.rep-nums', v).onclick = ev => { const b = ev.target.closest('button'); if (b) openReview(e, all, +b.dataset.i); };
+});
+
+/* ---------------- 练习历史 ---------------- */
+function histRow(e) {
+  const a = answeredOf(e), sec = resultSec(e);
+  return `<a class="hitem" href="${reportHash(e)}">
+    <div class="ht"><b>${esc(e.title || '练习')}</b><span>${dateText(e.ts)}${sec ? ' · 用时 ' + secText(sec) : ''}${a < e.total ? ` · 未答 ${e.total - a}` : ''}</span></div>
+    <div class="hr"><b>答对 ${e.correct}/${e.total}</b><span>${a ? '正确率 ' + pct(e.correct, a) + '%' : '未作答'}</span></div></a>`;
+}
+route(/^\/history$/, async v => {
+  const doing = await unfinished();
+  const done = [...Store.paperHistory(), ...Store.drillHistory().map(x => ({ ...x, pid: undefined }))].sort((a, b) => (b.ts || 0) - (a.ts || 0));
+  let shown = 50;
+  v.innerHTML = `<h1 class="pg">练习历史</h1>
+  <p class="sub">没做完的可以接着做；做完的点开看报告和解析。</p>
+  <div class="sec-title"><h3>进行中</h3><span>${doing.length ? '没做完的专项只存在这台设备上，套卷进度会随云同步' : ''}</span></div>
+  ${doing.length ? `<div class="hlist">${doing.map(x => `<div class="hitem">
+    <div class="ht"><b>${esc(x.title)}</b><span>${dateText(x.ts)} · 做到第 ${x.idx + 1} 题，已答 ${x.answered}/${x.total}</span></div>
+    <div class="row">${x.type === 'drill' ? `<button class="btn ghost" data-del="${esc(x.id)}">删除</button>` : ''}<button class="btn primary" data-go="${esc(x.id)}" data-type="${x.type}">继续</button></div></div>`).join('')}</div>`
+    : '<div class="card rep-none">没有未完成的练习</div>'}
+  <div class="sec-title"><h3>已完成</h3><span>${done.length} 次</span></div>
+  <div id="doneList"></div>`;
+  const drawDone = () => {
+    $('#doneList').innerHTML = done.length ? `<div class="hlist">${done.slice(0, shown).map(histRow).join('')}</div>
+      ${done.length > shown ? '<button class="btn" id="more" style="margin:14px auto 0;display:flex">显示更多</button>' : ''}` : '<div class="card rep-none">还没有完成过练习</div>';
+    if ($('#more')) $('#more').onclick = () => { shown += 50; drawDone(); };
+  };
+  drawDone();
+  $$('[data-go]', v).forEach(b => b.onclick = () => resumeAny(b.dataset.type, b.dataset.go));
+  $$('[data-del]', v).forEach(b => b.onclick = async () => {
+    const r = await ask('删除这份未完成的练习？', '已判过的题仍保留在作答记录和错题本里。', [['', '取消'], ['ok', '删除', 'danger']]);
+    if (r === 'ok') { Runs.drop(b.dataset.del); nav(); }
+  });
+});
+
 /* ---------------- 随机练习 ---------------- */
 route(/^\/random$/, async (v, m, q) => {
   const [meta, bk] = await Promise.all([D.meta(), D.buckets()]);
@@ -3699,7 +3924,7 @@ route(/^\/random$/, async (v, m, q) => {
   for (let i = pool.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [pool[i], pool[j]] = [pool[j], pool[i]]; }
   const locs = pool.slice(0, n);
   if (!locs.length) { location.hash = '#/home'; return; }
-  startRun('drill', fm === 'all' ? '随机练习' : '随机 · ' + MNAME[fm], locs);
+  startRun('drill', fm === 'all' ? '随机练习' : '随机 · ' + MNAME[fm], locs, { from: '#/home', replace: true });
 });
 
 /* ---------------- 单题深链 ---------------- */
@@ -3707,7 +3932,7 @@ route(/^\/q\/(\d+)$/, async (v, m) => {
   const idx = await D.index();
   const pos = idx.qids.indexOf(+m[1]);
   if (pos < 0) { v.innerHTML = '<div class="empty"><p>没有找到这道题</p></div>'; return; }
-  startRun('drill', '单题查看', [idx.locs[pos]]);
+  startRun('drill', '单题查看', [idx.locs[pos]], { from: '#/home', replace: true });
 });
 
 /* ---------------- 启动 ---------------- */
@@ -3729,8 +3954,9 @@ async function boot() {
   D.meta(); D.papers();
   if (Auth.server === false) GhSync.silentStartupPull();
 }
-// 关页面前尽量把未同步的记录推上去
+// 关页面前先存进度，再尽量把未同步的记录推上去
 window.addEventListener('pagehide', () => {
+  if (LEAVE) LEAVE();
   if (!Auth.user || !Sync.timer) return;
   clearTimeout(Sync.timer); Sync.timer = null;
   try {
