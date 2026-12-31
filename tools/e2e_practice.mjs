@@ -836,6 +836,33 @@ await test('B18 全站多选筛选：专项/套卷/错题本/收藏夹并集交�
   await click(p, '#fclear');
   assert.equal(await num(p), totalAll, '清空筛选后题数应恢复全量');
 
+  // 1.5) 回归：取消模块或取消题型时，下级失效考点必须自动清除，不能残留为幽灵选中项导致归 0
+  await click(p, '.chip[data-g="m"][data-v="05"]');
+  const nMod05 = await num(p);
+  assert.ok(nMod05 > 0, '单选判断推理应有题');
+  await click(p, '#fclear');
+
+  await click(p, '.chip[data-g="m"][data-v="03"]');
+  await click(p, '.chip[data-g="k"][data-v="中心理解"]');
+  await click(p, '.chip[data-g="m"][data-v="05"]');
+  await click(p, '.chip[data-g="m"][data-v="03"]'); // 取消模块 03，仅留模块 05
+  assert.equal(await p.locator('.chip[data-g="k"][data-v="中心理解"]').count(), 0, '取消模块后下级失效考点不应残留');
+  assert.match(await p.getAttribute('.chip[data-g="k"][data-v="all"]', 'class'), /\bon\b/, '考点清空后应自动回到全部');
+  assert.equal(await num(p), nMod05, '取消模块 A 后匹配题数应恢复为模块 B 正常题数（非 0）');
+  await click(p, '#fclear');
+
+  await click(p, '.chip[data-g="m"][data-v="03"]');
+  await click(p, '.chip[data-g="t"][data-v="逻辑填空"]');
+  const nFill = await num(p);
+  assert.ok(nFill > 0, '单选逻辑填空应有题');
+  await click(p, '.chip[data-g="t"][data-v="片段阅读"]');
+  await click(p, '.chip[data-g="k"][data-v="中心理解"]');
+  await click(p, '.chip[data-g="t"][data-v="片段阅读"]'); // 取消题型片段阅读，仅留逻辑填空
+  assert.equal(await p.locator('.chip[data-g="k"][data-v="中心理解"]').count(), 0, '取消题型后下级失效考点不应残留');
+  assert.match(await p.getAttribute('.chip[data-g="k"][data-v="all"]', 'class'), /\bon\b/, '取消题型后考点应回到全部');
+  assert.equal(await num(p), nFill, '取消题型 T1 后匹配题数应恢复为 T2 正常题数（非 0）');
+  await click(p, '#fclear');
+
   // 2) 旧版 prefs.drill 单值格式向后兼容
   const pLegacy = await open(PAD_H, {
     seed: { 'xc.prefs': { drill: { y: 2025, r: '北京', n: 20, dedupe: true, order: 'rand', ts: 1 } } },

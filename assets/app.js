@@ -3089,15 +3089,34 @@ route(/^\/drill$/, async (v, m, q) => {
     return [...map.entries()].map(([t, n]) => ({ v: t, label: t, cnt: n }));
   }
 
+  function eligibleKpMap() {
+    const mSet = new Set(st.m), tSet = new Set(st.t);
+    const map = new Map();
+    for (const k of meta.kps) {
+      if (mSet.size && !mSet.has(k.m)) continue;
+      if (tSet.size && !tSet.has(k.t)) continue;
+      map.set(k.k, (map.get(k.k) || 0) + k.n);
+    }
+    return map;
+  }
+
   function visibleKps() {
     const mSet = new Set(st.m), tSet = new Set(st.t);
-    let list = meta.kps.filter(k => (!mSet.size || mSet.has(k.m)) && (!tSet.size || tSet.has(k.t)) && k.k !== k.t);
     const map = new Map();
-    for (const k of list) map.set(k.k, (map.get(k.k) || 0) + k.n);
+    for (const k of meta.kps) {
+      if (mSet.size && !mSet.has(k.m)) continue;
+      if (tSet.size && !tSet.has(k.t)) continue;
+      if (k.k === k.t) continue;
+      map.set(k.k, (map.get(k.k) || 0) + k.n);
+    }
     let items = [...map.entries()].map(([k, n]) => ({ v: k, label: k, cnt: n }));
     if (!mSet.size) items = items.slice(0, 30);
+    // 仅补充归属合法但排在 Top 30 之外或同名（k === t）的已选考点
+    const eligible = eligibleKpMap();
     for (const selK of st.k) {
-      if (!items.some(x => x.v === selK)) items.unshift({ v: selK, label: selK, cnt: 0 });
+      if (eligible.has(selK) && !items.some(x => x.v === selK)) {
+        items.unshift({ v: selK, label: selK, cnt: eligible.get(selK) });
+      }
     }
     return items;
   }
@@ -3196,14 +3215,14 @@ route(/^\/drill$/, async (v, m, q) => {
       else {
         const validT = new Set(visibleSubs().map(x => x.v));
         st.t = st.t.filter(x => validT.has(x));
-        const validK = new Set(visibleKps().map(x => x.v));
+        const validK = eligibleKpMap();
         st.k = st.k.filter(x => validK.has(x));
       }
     } else if (g === 't') {
       st.t = toggleFilterArr(st.t, val);
       if (!st.t.length) st.k = [];
       else {
-        const validK = new Set(visibleKps().map(x => x.v));
+        const validK = eligibleKpMap();
         st.k = st.k.filter(x => validK.has(x));
       }
     } else if (g === 'k') st.k = toggleFilterArr(st.k, val);
