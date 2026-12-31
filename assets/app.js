@@ -4922,6 +4922,10 @@ route(/^\/ai$/, async (v, m, q) => {
     savedScrollY: 0,
     detailEl: null,
     keyHandler: null,
+    drawSeq: 0,
+    detailSeq: 0,
+    alive: true,
+    shardDegraded: false,
   };
 
   function defaultPeriodFor(mode) {
@@ -4932,30 +4936,48 @@ route(/^\/ai$/, async (v, m, q) => {
 
   if (!state.periodKey) state.periodKey = defaultPeriodFor(state.mode);
 
-  // 为当前周期内的记录补齐 loc 并按需加载题库分片
+  // 为当前周期内的记录补齐 loc 并按分片级容错加载题库分片
   async function loadPeriodQuestions(entries, mode, periodKey) {
     const sub = entries.filter(e => AI.periodKeyOf(e.d, mode) === periodKey);
+    let degraded = false;
     const needLookupIds = sub.filter(e => e.loc == null && e.id != null);
     if (needLookupIds.length) {
-      const idx = await D.index();
-      const idToLoc = new Map();
-      for (const e of needLookupIds) {
-        if (!idToLoc.has(e.id)) {
-          const pos = idx.qids.indexOf(Number(e.id));
-          if (pos >= 0) idToLoc.set(e.id, idx.locs[pos]);
+      try {
+        const idx = await D.index();
+        const idToLoc = new Map();
+        for (const e of needLookupIds) {
+          if (!idToLoc.has(e.id)) {
+            const pos = idx.qids.indexOf(Number(e.id));
+            if (pos >= 0) idToLoc.set(e.id, idx.locs[pos]);
+          }
         }
-      }
-      for (const e of needLookupIds) {
-        if (idToLoc.has(e.id)) e.loc = idToLoc.get(e.id);
+        for (const e of needLookupIds) {
+          if (idToLoc.has(e.id)) e.loc = idToLoc.get(e.id);
+        }
+      } catch (err) {
+        degraded = true;
       }
     }
     const locs = [...new Set(sub.map(e => e.loc).filter(l => l != null && Number.isInteger(l) && l >= 0))];
     const qByLoc = new Map();
     if (locs.length) {
-      const qs = await getQs(locs);
-      locs.forEach((loc, i) => { if (qs[i]) qByLoc.set(loc, qs[i]); });
+      const shardIds = [...new Set(locs.map(l => Math.floor(l / SHARD)))];
+      const settled = await Promise.allSettled(shardIds.map(k => D.shard(k)));
+      const shardMap = new Map();
+      settled.forEach((res, i) => {
+        if (res.status === 'fulfilled' && Array.isArray(res.value)) {
+          shardMap.set(shardIds[i], res.value);
+        } else {
+          degraded = true;
+        }
+      });
+      for (const loc of locs) {
+        const arr = shardMap.get(Math.floor(loc / SHARD));
+        const qObj = arr && arr[loc % SHARD];
+        if (qObj) qByLoc.set(loc, qObj);
+      }
     }
-    return qByLoc;
+    return { qByLoc, degraded };
   }
 
   function deltaBadge(cur, prev, unit, invertGood) {
@@ -4998,8 +5020,8 @@ route(/^\/ai$/, async (v, m, q) => {
         ${bars.map(b => {
           const h = b.total ? Math.max(10, Math.round((b.total / maxTotal) * 100)) : 0;
           const acc = b.answered ? pct(b.correct, b.answered) : null;
-          const tone = acc == null ? 'empty' : (acc >= 75 ? 'ok' : acc >= 55 ? 'mid' : 'low');
-          return `<div class="ai-bar-col" title="${esc(b.label)}${b.sub ? ' ' + esc(b.sub) : ''}：${b.total} 题${acc != null ? '，正确率 ' + acc + '%' : ''}">
+          const tone = !b.total ? 'empty' : (acc == null ? 'skip' : (acc >= 75 ? 'ok' : acc >= 55 ? 'mid' : 'low'));
+          return `<div class="ai-bar-col" title="${esc(b.label)}${b.sub ? ' ' + esc(b.sub) : ''}：${b.total} 题${acc != null ? '，正确率 ' + acc + '%' : (b.total ? '（仅跳过）' : '')}">
             <div class="ai-bar-num">${b.total || ''}</div>
             <div class="ai-bar-track"><i class="${tone}" style="height:${h}%"></i></div>
             <div class="ai-bar-lbl">${esc(b.label)}</div>
@@ -5153,16 +5175,26 @@ route(/^\/ai$/, async (v, m, q) => {
     }
 
     state.detailIdx = clamped;
+    const reqDetailSeq = ++state.detailSeq;
     const item = report.reviewItems[clamped];
     const total = report.reviewItems.length;
     const overlay = state.detailEl;
 
     let q = item.q;
+    let loadFailed = false;
     if (!q && item.loc != null) {
-      q = await getQ(item.loc);
-      item.q = q;
+      try {
+        q = await getQ(item.loc);
+        item.q = q;
+      } catch (err) {
+        loadFailed = true;
+      }
     }
-    const mat = q ? await getMat(q) : '';
+    let mat = '';
+    if (q) {
+      try { mat = await getMat(q); } catch (err) { mat = ''; }
+    }
+    if (!state.alive || reqDetailSeq !== state.detailSeq || !state.detailEl || !state.detailEl.isConnected) return;
     const det = item.det;
     const method = det.method;
     const ans = item.ans || (q ? q.a : '');
@@ -5221,12 +5253,12 @@ route(/^\/ai$/, async (v, m, q) => {
                   return `<div class="${cls}"><span class="k">${L}</span><span class="v">${plain ? '<i class="muted">（见图）</i>' : o}</span>${mark ? `<span class="mark">${mark}</span>` : ''}</div>`;
                 }).join('')}
               </div>
-            ` : '<p class="muted">未定位到该题的本地题库分片数据。</p>'}
+            ` : `<p class="muted">${loadFailed ? '原题分片加载失败，请稍后重试。' : '未定位到该题的本地题库分片数据。'}</p>`}
           </section>
 
           <section class="card ai-expbox">
             <div class="ai-sec-lbl">原题解析</div>
-            <div class="ai-exp-body">${q && q.e ? q.e.replace(/\n/g, '<br>') : '<i class="muted">（本题无官方解析）</i>'}</div>
+            <div class="ai-exp-body">${q && q.e ? q.e.replace(/\n/g, '<br>') : `<i class="muted">${loadFailed ? '（原题分片加载失败，暂无法显示解析）' : '（本题无官方解析）'}</i>`}</div>
           </section>
         </div>
       </div>
@@ -5242,8 +5274,11 @@ route(/^\/ai$/, async (v, m, q) => {
     $('#aiNextBtn', overlay).onclick = () => { if (clamped < total - 1) openDetail(clamped + 1); };
   }
 
-  // 离开 /ai 路由时自动清理覆盖层
+  // 离开 /ai 路由时自动清理覆盖层并终止旧异步渲染
   LEAVE = () => {
+    state.alive = false;
+    state.drawSeq++;
+    state.detailSeq++;
     if (state.detailEl) {
       state.detailEl.remove();
       state.detailEl = null;
@@ -5256,8 +5291,11 @@ route(/^\/ai$/, async (v, m, q) => {
   };
 
   async function draw() {
-    const periods = AI.listAvailablePeriods(allEntries, state.mode);
-    const hasCurrent = periods.includes(state.periodKey);
+    const seq = ++state.drawSeq;
+    const reqMode = state.mode;
+    const reqPeriod = state.periodKey;
+    const periods = AI.listAvailablePeriods(allEntries, reqMode);
+    const hasCurrent = periods.includes(reqPeriod);
     const latestKey = periods[0] || '';
 
     const modeTabs = [
@@ -5330,11 +5368,13 @@ route(/^\/ai$/, async (v, m, q) => {
       };
     }
 
-    const qByLoc = await loadPeriodQuestions(allEntries, state.mode, state.periodKey);
+    const { qByLoc, degraded } = await loadPeriodQuestions(allEntries, reqMode, reqPeriod);
+    if (!state.alive || seq !== state.drawSeq || !v.isConnected) return;
+    state.shardDegraded = degraded;
     const report = AI.buildPeriodReport({
       entries: allEntries,
-      mode: state.mode,
-      periodKey: state.periodKey,
+      mode: reqMode,
+      periodKey: reqPeriod,
       qByLoc,
       wrongMap,
     });
@@ -5375,7 +5415,7 @@ route(/^\/ai$/, async (v, m, q) => {
         <div class="statbox">
           <span>单题均时</span>
           <b>${m.avgSec != null ? m.avgSec + ' 秒' : '—'}</b>
-          <div class="ai-kpi-sub">${showCompare ? deltaBadge(m.avgSec, pm ? pm.avgSec : null, '秒', true) : (m.secCnt ? `统计 ${m.secCnt} 题用时` : '暂无用时记录')}</div>
+          <div class="ai-kpi-sub">${showCompare ? deltaBadge(m.avgSec, pm ? pm.avgSec : null, '秒', true) : (m.answeredSecCnt ? `按已答 ${m.answered} 题计算` : '暂无用时记录')}</div>
         </div>
         <div class="statbox">
           <span>总耗时</span>

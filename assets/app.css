@@ -742,6 +742,7 @@ body.store-bad.run-mode .run{top:104px;bottom:0;height:auto}
 .ai-bar-track i.ok{background:linear-gradient(180deg,#34c76b,#16a34a)}
 .ai-bar-track i.mid{background:linear-gradient(180deg,#6c95ff,#3b6cf6)}
 .ai-bar-track i.low{background:linear-gradient(180deg,#f27877,#e0403f)}
+.ai-bar-track i.skip{background:linear-gradient(180deg,#cbd5e1,#94a3b8)}
 .ai-bar-track i.empty{background:transparent}
 .ai-bar-lbl{font-size:11.5px;color:var(--ink2);white-space:nowrap}
 .ai-bar-sub{font-size:10.5px;color:var(--ink3);white-space:nowrap;font-variant-numeric:tabular-nums}

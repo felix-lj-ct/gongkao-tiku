@@ -485,22 +485,76 @@
       .trim();
   }
 
+  function stripTagsKeepSpace(html) {
+    return String(html || '')
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<\/p>/gi, '\n')
+      .replace(/<[^>]+>/g, '');
+  }
+
+  function detectBlanks(rawHtml) {
+    const raw = stripTagsKeepSpace(rawHtml);
+    const hasUnderline = /_{2,}|—{2,}|＿{2,}/.test(raw);
+    const hasSpaceBlank = /(?:&nbsp;|\u00a0|\u3000){2,}|(?:\u00a0[ \t]*){3,}| {4,}/.test(raw);
+    // 排除末尾答题括号（如「下列说法正确的是（ ）。」），识别正文中的括号挖空
+    const bodyWithoutTail = raw.replace(/[（(](?:\s|&nbsp;|\u00a0|\u3000)*[）)][。？?！!：:\s]*$/, '');
+    const parenMatches = raw.match(/[（(](?:\s|&nbsp;|\u00a0|\u3000)+[）)]/g) || [];
+    const hasMidParen = /[（(](?:\s|&nbsp;|\u00a0|\u3000)+[）)]/.test(bodyWithoutTail) || parenMatches.length >= 2;
+    return {
+      hasLongBlank: hasUnderline || hasSpaceBlank,
+      hasMidParen,
+      hasAnyBlank: hasUnderline || hasSpaceBlank || hasMidParen,
+    };
+  }
+
+  function extractAsk(rawHtml) {
+    const raw = stripTagsKeepSpace(rawHtml)
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/[\u00a0\u3000]/g, ' ');
+    const lines = raw.split(/\n+/).map(s => s.replace(/\s+/g, ' ').trim()).filter(Boolean);
+    if (lines.length > 1) {
+      const last = lines[lines.length - 1];
+      if (last.length <= 65 && /[？?：:（）()]|最恰当|正确的|不正确的|主要|意在|标题|接下来|下文|推出|符合|态度|含义|指代|理解|排列|排序|语序/.test(last)) {
+        return last;
+      }
+    }
+    const flat = lines.join(' ');
+    const parts = flat.split(/[。！？]/).map(s => s.trim()).filter(Boolean);
+    const tail = parts.length ? parts[parts.length - 1] : flat;
+    return tail.length <= 80 ? tail : flat.slice(-80);
+  }
+
   function avgOptionLen(q) {
     if (!q || !Array.isArray(q.o) || !q.o.length) return 0;
     const lens = q.o.map(o => stripHtml(o).length);
     return lens.reduce((a, b) => a + b, 0) / lens.length;
   }
 
-  function isIdiomOption(text) {
-    const parts = text.split(/[\s、，,\/]+/).map(s => s.trim()).filter(Boolean);
-    return parts.length > 0 && parts.every(p => /^[\u4e00-\u9fa5]{4}$/.test(p));
+  function classifyFillLabel(q, rawK) {
+    if (!q || !Array.isArray(q.o) || !q.o.length) return rawK || '逻辑填空';
+    const tokens = [];
+    for (const o of q.o) {
+      const parts = stripHtml(o).split(/[\s、，,\/]+/).map(s => s.trim()).filter(Boolean);
+      for (const p of parts) tokens.push(p);
+    }
+    if (!tokens.length) return rawK || '逻辑填空';
+    const idiomCnt = tokens.filter(p => /^[\u4e00-\u9fa5]{4}$/.test(p)).length;
+    const realCnt = tokens.filter(p => /^[\u4e00-\u9fa5]{1,3}$/.test(p)).length;
+    if (idiomCnt === tokens.length) return '成语辨析';
+    if (idiomCnt === 0 && realCnt > 0) return '实词辨析';
+    // 混合时：不以四字成语为主则归为实词辨析，否则归为实词与成语综合辨析
+    if (idiomCnt / tokens.length < 0.5) return '实词辨析';
+    return '实词与成语综合辨析';
   }
 
   function detectQuestionType(q, fallback) {
     const mod = (q && q.m) || (fallback && fallback.m) || '';
     const rawT = (q && q.t) || (fallback && fallback.tp) || '';
     const rawK = (q && q.k && q.k !== 'none' ? q.k : '') || (fallback && Array.isArray(fallback.kp) && fallback.kp[0]) || rawT || '';
-    const stem = q ? stripHtml(q.s) : '';
+    const rawS = q ? String(q.s || '') : '';
+    const stem = q ? stripHtml(rawS) : '';
+    const ask = q ? extractAsk(rawS) : '';
+    const blanks = q ? detectBlanks(rawS) : { hasLongBlank: false, hasMidParen: false, hasAnyBlank: false };
     const optAvg = q ? avgOptionLen(q) : 0;
 
     let methodKey = '';
@@ -508,52 +562,48 @@
 
     if (mod === '03') {
       const circledCount = (stem.match(/[①②③④⑤⑥]/g) || []).length;
-      const hasOrderAsk = /重新排列|语序最恰当|排列最恰当|排序/.test(stem);
-      const hasBlankLine = /_{3,}|—{3,}|（\s*）|\(\s*\)/.test(stem);
-      const hasFillSentenceAsk = /填入[划画]?横线部分最恰当/.test(stem) && !/依次填入/.test(stem);
-      const hasFillWordAsk = /依次填入[划画]?横线部分|填入[划画]?横线部分最恰当/.test(stem);
+      const hasOrderAsk = /重新排列|语序最恰当|排列最恰当|排序/.test(ask);
+      const hasFillSentenceAsk = /填入[划画]?横线(?:部分|处)?最恰当/.test(ask) && !/依次填入/.test(ask);
+      const hasFillWordAsk = /依次填入|填入[划画]?横线(?:部分|处)|填入括号内/.test(ask);
 
       if (circledCount >= 3 && hasOrderAsk) {
         methodKey = '03:语句排序';
         label = '语句排序';
-      } else if (hasBlankLine && hasFillSentenceAsk && optAvg >= 10) {
+      } else if (blanks.hasAnyBlank && hasFillSentenceAsk && optAvg >= 10) {
         methodKey = '03:语句填空';
         label = '语句填空';
-      } else if (hasBlankLine && hasFillWordAsk && (optAvg < 12 || /依次填入/.test(stem))) {
+      } else if (
+        (blanks.hasLongBlank && (hasFillWordAsk || (optAvg > 0 && optAvg < 12))) ||
+        (blanks.hasMidParen && (hasFillWordAsk || rawT === '逻辑填空' || (optAvg > 0 && optAvg < 12)))
+      ) {
         methodKey = '03:逻辑填空';
-        if (q && Array.isArray(q.o) && q.o.length) {
-          const texts = q.o.map(stripHtml);
-          const allIdiom = texts.every(isIdiomOption);
-          const anyIdiom = texts.some(t => t.split(/[\s、，,\/]+/).some(p => /^[\u4e00-\u9fa5]{4}$/.test(p)));
-          if (allIdiom) label = '成语辨析';
-          else if (anyIdiom && texts.some(t => t.split(/[\s、，,\/]+/).some(p => /^[\u4e00-\u9fa5]{2,3}$/.test(p)))) label = '实词与成语综合辨析';
-          else label = '实词辨析';
-        } else {
-          label = rawK || '逻辑填空';
-        }
-      } else if (/可以推出|下列说法.*(正确|不正确|有误|错误)|以下.*(符合|不符合)文意|未提及|相符的是|不相符的是/.test(stem)) {
+        label = classifyFillLabel(q, rawK);
+      } else if (/可以推出|下列说法.*(正确|不正确|有误|错误)|以下.*(符合|不符合)文意|未提及|相符的是|不相符的是/.test(ask)) {
         methodKey = '03:细节判断';
         label = '细节判断';
-      } else if (/标题/.test(stem)) {
+      } else if (/标题/.test(ask)) {
         methodKey = '03:标题填入';
         label = '标题填入';
-      } else if (/接下来最有可能|下文最可能|紧接着/.test(stem)) {
+      } else if (/接下来最有可能|下文最可能|紧接着/.test(ask)) {
         methodKey = '03:接语选择';
         label = '接语选择';
-      } else if (/主要(说明|强调|阐述|介绍|讲|谈|论述)|意在(说明|强调|告诉|表明)|主旨|核心观点|最能概括|告诉我们/.test(stem)) {
+      } else if (/主要(说明|强调|阐述|介绍|讲|谈|论述)|意在(说明|强调|告诉|表明)|主旨|核心观点|最能概括|告诉我们/.test(ask)) {
         methodKey = '03:中心理解';
         label = '中心理解';
-      } else if (/态度|看法|立场/.test(stem)) {
+      } else if (/态度|看法|立场/.test(ask)) {
         methodKey = '03:态度词句';
         label = '态度观点';
-      } else if (/含义|指代|理解正确/.test(stem)) {
+      } else if (/含义|指代|理解正确/.test(ask)) {
         methodKey = '03:态度词句';
         label = '词句理解';
       } else {
-        // 无题干或未命中关键词时按原始标签归类
+        // 无题干或未命中提问关键词时按原始标签归类
         if (/排序/.test(rawK)) { methodKey = '03:语句排序'; label = '语句排序'; }
         else if (/语句填空/.test(rawK)) { methodKey = '03:语句填空'; label = '语句填空'; }
-        else if (/逻辑填空|实词|成语/.test(rawK) || rawT === '逻辑填空') { methodKey = '03:逻辑填空'; label = rawK || '逻辑填空'; }
+        else if (/逻辑填空|实词|成语/.test(rawK) || rawT === '逻辑填空') {
+          methodKey = '03:逻辑填空';
+          label = q ? classifyFillLabel(q, rawK) : (rawK || '逻辑填空');
+        }
         else if (/细节/.test(rawK)) { methodKey = '03:细节判断'; label = '细节判断'; }
         else if (/标题/.test(rawK)) { methodKey = '03:标题填入'; label = '标题填入'; }
         else if (/下文|接语/.test(rawK)) { methodKey = '03:接语选择'; label = '接语选择'; }
@@ -818,23 +868,30 @@
 
   /* ---------------- 周期统计与薄弱点分析 ---------------- */
   function summarizeMetrics(list) {
-    let total = 0, answered = 0, skipped = 0, correct = 0, secSum = 0, secCnt = 0;
+    let total = 0, answered = 0, skipped = 0, correct = 0;
+    let totalSec = 0, secCnt = 0;
+    let answeredSec = 0, answeredSecCnt = 0;
     for (const e of list) {
       total++;
+      const hasSec = typeof e.sec === 'number' && Number.isFinite(e.sec) && e.sec >= 0;
+      if (hasSec) {
+        totalSec += e.sec;
+        secCnt++;
+      }
       if (e.skipped) {
         skipped++;
       } else {
         answered++;
         if (e.ok) correct++;
-      }
-      if (typeof e.sec === 'number' && Number.isFinite(e.sec) && e.sec >= 0) {
-        secSum += e.sec;
-        secCnt++;
+        if (hasSec) {
+          answeredSec += e.sec;
+          answeredSecCnt++;
+        }
       }
     }
     const accuracy = answered ? Math.round((correct / answered) * 100) : null;
-    const avgSec = secCnt ? Math.round(secSum / secCnt) : null;
-    return { total, answered, skipped, correct, wrong: answered - correct, accuracy, avgSec, totalSec: secSum, secCnt };
+    const avgSec = answered > 0 && answeredSecCnt > 0 ? Math.round(answeredSec / answered) : null;
+    return { total, answered, skipped, correct, wrong: answered - correct, accuracy, avgSec, totalSec, answeredSec, secCnt, answeredSecCnt };
   }
 
   function buildRhythm(list, mode, periodKey) {
@@ -1019,17 +1076,17 @@
         g.answered++;
         if (item.ok) g.correct++;
         else g.wrong++;
+        if (typeof item.sec === 'number' && Number.isFinite(item.sec) && item.sec >= 0) {
+          g.secSum += item.sec;
+          g.secCnt++;
+        }
       }
       if (!item.ok && item.wrongCount >= 2) g.repeatWrong++;
-      if (typeof item.sec === 'number' && Number.isFinite(item.sec) && item.sec >= 0) {
-        g.secSum += item.sec;
-        g.secCnt++;
-      }
     }
 
     const weaknesses = [...groupMap.values()].map(g => {
       const accuracy = g.answered ? Math.round((g.correct / g.answered) * 100) : 0;
-      const avgSec = g.secCnt ? Math.round(g.secSum / g.secCnt) : null;
+      const avgSec = g.answered > 0 && g.secCnt > 0 ? Math.round(g.secSum / g.answered) : null;
       const targetSec = g.method.targetSec || 50;
       const errRate = g.total ? (g.wrong + g.skipped) / g.total : 0;
       const timePenalty = avgSec != null && avgSec > targetSec ? Math.min(35, ((avgSec - targetSec) / targetSec) * 25) : 0;

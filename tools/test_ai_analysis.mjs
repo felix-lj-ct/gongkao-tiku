@@ -55,6 +55,51 @@ function runUnitTests() {
   assert.equal(dDetail.label, '细节判断');
   assert.equal(dDetail.corrected, true);
 
+  // 真实题库样本特征测试（连续 U+00A0 横线、括号挖空、正文含「态度」）
+  const idx = JSON.parse(fs.readFileSync(path.join(ROOT, 'data/index.json'), 'utf8'));
+  const readRealQ = qid => {
+    const pos = idx.qids.indexOf(qid);
+    assert.ok(pos >= 0, `题库应存在 #${qid}`);
+    const loc = idx.locs[pos];
+    const shard = JSON.parse(fs.readFileSync(path.join(ROOT, `data/qs/${Math.floor(loc / 600)}.json`), 'utf8'));
+    return shard[loc % 600];
+  };
+  const real5101871 = AI.detectQuestionType(readRealQ(5101871));
+  assert.equal(real5101871.label, '语句填空', '#5101871 应从语句排序纠偏为语句填空');
+  assert.equal(real5101871.corrected, true);
+
+  const real19526379 = AI.detectQuestionType(readRealQ(19526379));
+  assert.equal(real19526379.label, '语句填空', '#19526379 应从语句排序纠偏为语句填空');
+  assert.equal(real19526379.corrected, true);
+
+  const real2261914 = AI.detectQuestionType(readRealQ(2261914));
+  assert.equal(real2261914.label, '实词辨析', '#2261914 括号挖空应从成语辨析纠偏为实词辨析');
+  assert.equal(real2261914.corrected, true);
+
+  const real5509675 = AI.detectQuestionType(readRealQ(5509675));
+  assert.equal(real5509675.label, '实词辨析', '#5509675 正文含态度不应误判为态度观点');
+  assert.equal(real5509675.methodKey, '03:逻辑填空');
+
+  // 2026-12-30 单题均时口径测试：9 题已答共 664s + 1 题跳过 10s => 均时 74 秒，总耗时 674 秒
+  const avgEntries = [
+    ...[80, 72, 70, 75, 68, 74, 76, 79, 70].map((sec, i) => ({
+      id: 100 + i, loc: 50 + i, m: '03', tp: '片段阅读', kp: ['中心理解'],
+      pick: 'A', ans: 'A', ok: true, skipped: false, sec, d: '2026-12-30', ts: 1798612500000 + i * 1000,
+    })),
+    {
+      id: 200, loc: 75, m: '04', tp: '数学运算', kp: ['几何问题'],
+      pick: '', ans: 'B', ok: false, skipped: true, sec: 10, d: '2026-12-30', ts: 1798612590000,
+    },
+  ];
+  const avgReport = AI.buildPeriodReport({
+    entries: avgEntries, mode: 'day', periodKey: '2026-12-30', qByLoc: new Map(), wrongMap: {},
+  });
+  assert.equal(avgReport.metrics.answered, 9);
+  assert.equal(avgReport.metrics.skipped, 1);
+  assert.equal(avgReport.metrics.avgSec, 74, '单题均时应按已答题计算为 74 秒');
+  assert.equal(avgReport.metrics.totalSec, 674, '总耗时仍应为全部 674 秒');
+  assert.equal(AI.formatShortDuration(avgReport.metrics.totalSec), '11 分 14 秒');
+
   // 自然周（周一至周日）边界测试
   assert.equal(AI.weekStartKey ? AI.weekStartKey('2026-12-30') : AI.periodKeyOf('2026-12-30', 'week'), '2026-12-28');
   assert.equal(AI.periodKeyOf('2027-01-03', 'week'), '2026-12-28');
@@ -116,9 +161,15 @@ const MIME = {
 };
 
 function startStaticServer() {
+  const control = { failShards: false };
   return new Promise(resolve => {
     const srv = http.createServer((req, res) => {
       const urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
+      if (control.failShards && /^\/data\/qs\/\d+\.json$/.test(urlPath)) {
+        res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Simulated shard error');
+        return;
+      }
       const rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
       const full = path.resolve(ROOT, rel);
       if (!full.startsWith(ROOT) || !fs.existsSync(full) || fs.statSync(full).isDirectory()) {
@@ -132,7 +183,7 @@ function startStaticServer() {
     });
     srv.listen(0, '127.0.0.1', () => {
       const addr = srv.address();
-      resolve({ srv, base: `http://127.0.0.1:${addr.port}/` });
+      resolve({ srv, base: `http://127.0.0.1:${addr.port}/`, control });
     });
   });
 }
@@ -214,16 +265,18 @@ async function launchChrome() {
 
 /* ==================== 3. 构造真实 progress.json 样本数据 ==================== */
 function buildSampleStorage() {
-  // 包含 gongkao-records 历史中的真实题号 (2031174, 11367774) 及本地分片真实题目，覆盖日/周/月及跨期对比
+  // 2026-12-30：9 题已答共 664s（avgSec = 74s）+ 1 题跳过 10s（totalSec = 674s = 11 分 14 秒）
+  // 包含真实纠偏验证题：#5101871 (loc 21529), #2261914 (loc 39881), #5509675 (loc 13542)
   const log = [
-    // 2026-12-30（当日，多道错题以验证滚动与列表）
     { id: 2031174, qid: 2031174, loc: 50101, m: '06', tp: '增长', kp: ['数据查找与简单计算'], pick: 'A', ans: 'C', ok: false, sec: 72, mode: 'drill', d: '2026-12-30', t: Date.parse('2026-12-30T14:35:00+08:00'), ts: Date.parse('2026-12-30T14:35:00+08:00') },
     { id: 11367774, qid: 11367774, loc: 5771, m: '05', tp: '逻辑判断', kp: ['真假推理'], pick: 'B', ans: 'D', ok: false, sec: 84, mode: 'drill', d: '2026-12-30', t: Date.parse('2026-12-30T15:15:00+08:00'), ts: Date.parse('2026-12-30T15:15:00+08:00') },
-    { id: 19452386, qid: 19452386, loc: 50, m: '03', tp: '片段阅读', kp: ['细节判断'], pick: 'A', ans: 'C', ok: false, sec: 68, mode: 'drill', d: '2026-12-30', t: Date.parse('2026-12-30T15:20:00+08:00'), ts: Date.parse('2026-12-30T15:20:00+08:00') },
-    { id: 19452387, qid: 19452387, loc: 51, m: '03', tp: '片段阅读', kp: ['中心理解'], pick: 'B', ans: 'B', ok: true, sec: 45, mode: 'drill', d: '2026-12-30', t: Date.parse('2026-12-30T15:22:00+08:00'), ts: Date.parse('2026-12-30T15:22:00+08:00') },
-    { id: 19452388, qid: 19452388, loc: 52, m: '03', tp: '片段阅读', kp: ['细节判断'], pick: 'B', ans: 'C', ok: false, sec: 78, mode: 'drill', d: '2026-12-30', t: Date.parse('2026-12-30T15:25:00+08:00'), ts: Date.parse('2026-12-30T15:25:00+08:00') },
+    { id: 2261914, qid: 2261914, loc: 39881, m: '03', tp: '逻辑填空', kp: ['成语辨析'], pick: 'A', ans: 'D', ok: false, sec: 64, mode: 'drill', d: '2026-12-30', t: Date.parse('2026-12-30T15:17:00+08:00'), ts: Date.parse('2026-12-30T15:17:00+08:00') },
+    { id: 5509675, qid: 5509675, loc: 13542, m: '03', tp: '逻辑填空', kp: ['实词辨析'], pick: 'A', ans: 'B', ok: false, sec: 70, mode: 'drill', d: '2026-12-30', t: Date.parse('2026-12-30T15:19:00+08:00'), ts: Date.parse('2026-12-30T15:19:00+08:00') },
+    { id: 5101871, qid: 5101871, loc: 21529, m: '03', tp: '语句表达', kp: ['语句排序'], pick: 'A', ans: 'D', ok: false, sec: 88, mode: 'drill', d: '2026-12-30', t: Date.parse('2026-12-30T15:21:00+08:00'), ts: Date.parse('2026-12-30T15:21:00+08:00') },
+    { id: 19452386, qid: 19452386, loc: 50, m: '03', tp: '片段阅读', kp: ['细节判断'], pick: 'A', ans: 'C', ok: false, sec: 68, mode: 'drill', d: '2026-12-30', t: Date.parse('2026-12-30T15:23:00+08:00'), ts: Date.parse('2026-12-30T15:23:00+08:00') },
+    { id: 19452387, qid: 19452387, loc: 51, m: '03', tp: '片段阅读', kp: ['中心理解'], pick: 'B', ans: 'B', ok: true, sec: 61, mode: 'drill', d: '2026-12-30', t: Date.parse('2026-12-30T15:25:00+08:00'), ts: Date.parse('2026-12-30T15:25:00+08:00') },
     { id: 12867717, qid: 12867717, loc: 76, m: '04', tp: '数学运算', kp: ['行程问题'], pick: 'A', ans: 'C', ok: false, sec: 95, mode: 'drill', d: '2026-12-30', t: Date.parse('2026-12-30T15:30:00+08:00'), ts: Date.parse('2026-12-30T15:30:00+08:00') },
-    { id: 19452558, qid: 19452558, loc: 30, m: '02', tp: '科技常识', kp: ['科技常识'], pick: 'D', ans: 'D', ok: true, sec: 22, mode: 'drill', d: '2026-12-30', t: Date.parse('2026-12-30T15:35:00+08:00'), ts: Date.parse('2026-12-30T15:35:00+08:00') },
+    { id: 19452558, qid: 19452558, loc: 30, m: '02', tp: '科技常识', kp: ['科技常识'], pick: 'D', ans: 'D', ok: true, sec: 62, mode: 'drill', d: '2026-12-30', t: Date.parse('2026-12-30T15:35:00+08:00'), ts: Date.parse('2026-12-30T15:35:00+08:00') },
     // 2026-12-29（同周不同日）
     { id: 19452585, qid: 19452585, loc: 31, m: '02', tp: '科技常识', kp: ['科技常识'], pick: 'A', ans: 'A', ok: true, sec: 26, mode: 'drill', d: '2026-12-29', t: Date.parse('2026-12-29T20:10:00+08:00'), ts: Date.parse('2026-12-29T20:10:00+08:00') },
     { id: 17056429, qid: 17056429, loc: 32, m: '02', tp: '科技常识', kp: ['科技常识'], pick: 'B', ans: 'C', ok: false, sec: 34, mode: 'drill', d: '2026-12-29', t: Date.parse('2026-12-29T20:12:00+08:00'), ts: Date.parse('2026-12-29T20:12:00+08:00') },
@@ -237,7 +290,7 @@ function buildSampleStorage() {
   const wrong = {
     '2031174': { n: 2, t: Date.parse('2026-12-30T14:35:00+08:00'), loc: 50101, m: '06' },
     '11367774': { n: 1, t: Date.parse('2026-12-30T15:15:00+08:00'), loc: 5771, m: '05' },
-    '19452386': { n: 2, t: Date.parse('2026-12-30T15:20:00+08:00'), loc: 50, m: '03' },
+    '19452386': { n: 2, t: Date.parse('2026-12-30T15:23:00+08:00'), loc: 50, m: '03' },
   };
 
   const drillHistory = [
@@ -248,13 +301,29 @@ function buildSampleStorage() {
       answered: 2,
       correct: 1,
       accuracy: 33,
-      sec: 130,
-      act: 130,
+      sec: 139,
+      act: 139,
       locs: [50, 51, 75],
       ans: 'A,B,',
       res: '01-',
-      secs: '68,45,17',
+      secs: '68,61,10',
       ts: Date.parse('2026-12-30T15:40:00+08:00'),
+    },
+    // 2026-12-28 仅跳过题，验证周视图中性灰样式
+    {
+      title: '专项 · 仅跳过验证',
+      mode: 'drill',
+      total: 1,
+      answered: 0,
+      correct: 0,
+      accuracy: 0,
+      sec: 8,
+      act: 8,
+      locs: [75],
+      ans: '',
+      res: '-',
+      secs: '8',
+      ts: Date.parse('2026-12-28T10:00:00+08:00'),
     },
   ];
 
@@ -266,7 +335,7 @@ async function runBrowserTests() {
   if (!fs.existsSync(CHROME_PATH)) {
     throw new Error('未找到 Chrome: ' + CHROME_PATH);
   }
-  const { srv, base } = await startStaticServer();
+  const { srv, base, control } = await startStaticServer();
   const cdp = await launchChrome();
   const errors = [];
 
@@ -293,28 +362,44 @@ async function runBrowserTests() {
     })()`);
 
     // 2) 验证每日AI分析默认加载最近有记录日期 (2026-12-30)
-    await cdp.waitFor('document.querySelectorAll(".ai-rrow").length >= 6');
-    const dayInfo = await cdp.evalJs(`(() => ({
-      selVal: document.querySelector('#aiPeriodSel')?.value,
-      kpis: [...document.querySelectorAll('.ai-kpis .statbox b')].map(b => b.textContent.trim()),
-      kpiSub0: document.querySelector('.ai-kpis .statbox .ai-kpi-sub')?.textContent.trim(),
-      weakRows: document.querySelectorAll('.ai-weak-tbl tbody tr').length,
-      suggCards: document.querySelectorAll('.ai-sugg').length,
-      reviewRows: document.querySelectorAll('.ai-rrow').length,
-      hasSkippedTag: document.body.innerText.includes('已跳过'),
-      hasSource: document.body.innerText.includes('粉笔《行测的思维》'),
-    }))()`);
+    await cdp.waitFor('document.querySelectorAll(".ai-rrow").length >= 8');
+    const dayInfo = await cdp.evalJs(`(() => {
+      const rows = [...document.querySelectorAll('.ai-rrow')];
+      const labelById = {};
+      for (const r of rows) {
+        const qid = r.querySelector('.ai-rqid')?.textContent.trim();
+        const tag = r.querySelector('.tag.blue')?.textContent.trim();
+        if (qid) labelById[qid] = tag;
+      }
+      return {
+        selVal: document.querySelector('#aiPeriodSel')?.value,
+        kpis: [...document.querySelectorAll('.ai-kpis .statbox b')].map(b => b.textContent.trim()),
+        kpiSub0: document.querySelector('.ai-kpis .statbox .ai-kpi-sub')?.textContent.trim(),
+        weakRows: document.querySelectorAll('.ai-weak-tbl tbody tr').length,
+        suggCards: document.querySelectorAll('.ai-sugg').length,
+        reviewRows: rows.length,
+        hasSkippedTag: document.body.innerText.includes('已跳过'),
+        hasSource: document.body.innerText.includes('粉笔《行测的思维》'),
+        labelById,
+      };
+    })()`);
     assert.equal(dayInfo.selVal, '2026-12-30', '日视图应默认选中最近有记录的 2026-12-30');
-    assert.equal(dayInfo.kpis[0], '8', '当日应含 7 道已答 + 1 道跳过 = 8 题');
-    assert.ok(dayInfo.kpiSub0.includes('已答 7') && dayInfo.kpiSub0.includes('跳过 1'), '应展示已答与跳过数');
-    assert.ok(dayInfo.weakRows >= 4, '薄弱点排行应渲染各子题型');
+    assert.equal(dayInfo.kpis[0], '10', '当日应含 9 道已答 + 1 道跳过 = 10 题');
+    assert.equal(dayInfo.kpis[2], '74 秒', '单题均时应按已答 9 题计算为 74 秒');
+    assert.equal(dayInfo.kpis[3], '11 分 14 秒', '总耗时应为全部 674 秒即 11 分 14 秒');
+    assert.ok(dayInfo.kpiSub0.includes('已答 9') && dayInfo.kpiSub0.includes('跳过 1'), '应展示已答与跳过数');
+    assert.equal(dayInfo.labelById['#5101871'], '语句填空', '#5101871 应展示为语句填空');
+    assert.equal(dayInfo.labelById['#2261914'], '实词辨析', '#2261914 应展示为实词辨析');
+    assert.equal(dayInfo.labelById['#5509675'], '实词辨析', '#5509675 应展示为实词辨析');
+    assert.ok(dayInfo.weakRows >= 5, '薄弱点排行应渲染各子题型');
     assert.ok(dayInfo.suggCards >= 2, '应生成针对性练习建议卡片');
-    assert.equal(dayInfo.reviewRows, 6, '当日应有 5 错题 + 1 跳过题 = 6 题待复盘');
+    assert.equal(dayInfo.reviewRows, 8, '当日应有 7 错题 + 1 跳过题 = 8 题待复盘');
     assert.equal(dayInfo.hasSkippedTag, true, '应标注跳过题');
     assert.equal(dayInfo.hasSource, true, '应展示方法论出处');
-    console.log('PASS: Daily AI analysis view rendered with real progress.json sample');
+    console.log('PASS: Daily AI analysis view rendered with real sample (avgSec=74s, #5101871/#2261914/#5509675 corrected)');
 
     // 3) 验证滚动位置保留、看原题、展开方法论详情、下一题、Esc 返回
+    await new Promise(r => setTimeout(r, 120));
     await cdp.evalJs(`(() => { window.scrollTo(0, 420); })()`);
     await new Promise(r => setTimeout(r, 120));
     const scrollBefore = await cdp.evalJs('Math.round(window.scrollY)');
@@ -377,9 +462,11 @@ async function runBrowserTests() {
       selVal: document.querySelector('#aiPeriodSel')?.value,
       barCount: document.querySelectorAll('.ai-bar-col').length,
       deltas: [...document.querySelectorAll('.ai-delta')].map(x => x.textContent.trim()),
+      monBarClass: document.querySelectorAll('.ai-bar-col .ai-bar-track i')[0]?.className || '',
     }))()`);
     assert.equal(weekInfo.selVal, '2026-12-28');
     assert.equal(weekInfo.barCount, 7);
+    assert.equal(weekInfo.monBarClass, 'skip', '仅跳过题的日期柱状图应使用中性灰 skip 样式');
     assert.ok(weekInfo.deltas.some(d => d.includes('较上期')), '周视图应展示与上期对比变化');
 
     // 切到每月AI分析
@@ -439,6 +526,36 @@ async function runBrowserTests() {
       await cdp.waitFor('document.querySelector("#aiDetailOverlay") === null');
       console.log(`PASS: ${name} (${w}x${h}) layout verified without overflow`);
     }
+
+    // 7) 验证题库分片 500 加载失败时的容错降级（强制整页重载以清空内存分片缓存）
+    control.failShards = true;
+    await cdp.send('Page.reload', { ignoreCache: true });
+    await cdp.waitFor('document.querySelectorAll(".ai-rrow").length >= 8');
+    const degradedInfo = await cdp.evalJs(`(() => ({
+      hasGlobalErr: document.body.innerText.includes('出错了：'),
+      kpiTotal: document.querySelector('.ai-kpis .statbox b')?.textContent.trim(),
+      weakRows: document.querySelectorAll('.ai-weak-tbl tbody tr').length,
+      reviewRows: document.querySelectorAll('.ai-rrow').length,
+    }))()`);
+    assert.equal(degradedInfo.hasGlobalErr, false, '分片 500 时不应触发全局报错页');
+    assert.equal(degradedInfo.kpiTotal, '10', '分片 500 时仍应基于本地 log 正常统计');
+    assert.ok(degradedInfo.weakRows >= 4, '分片 500 时仍应展示薄弱点排行');
+    assert.equal(degradedInfo.reviewRows, 8, '分片 500 时仍应展示错题与跳过题列表');
+
+    await cdp.evalJs(`document.querySelector('.ai-rrow .ai-view-btn').click()`);
+    await cdp.waitFor('document.querySelector("#aiDetailOverlay #aiBackBtn") !== null');
+    const degradedDetail = await cdp.evalJs(`(() => ({
+      hasBack: !!document.querySelector('#aiDetailOverlay #aiBackBtn'),
+      hasMethod: !!document.querySelector('#aiDetailOverlay .ai-method-box'),
+      qboxText: document.querySelector('#aiDetailOverlay .ai-qbox')?.textContent || '',
+    }))()`);
+    assert.equal(degradedDetail.hasBack, true, '分片缺失时原题页应保留返回按钮');
+    assert.equal(degradedDetail.hasMethod, true, '分片缺失时原题页应保留方法论卡片');
+    assert.ok(degradedDetail.qboxText.includes('原题分片加载失败'), '分片缺失时应展示简洁降级提示');
+    await cdp.evalJs(`document.querySelector('#aiBackBtn').click()`);
+    await cdp.waitFor('document.querySelector("#aiDetailOverlay") === null');
+    control.failShards = false;
+    console.log('PASS: Shard 500 graceful degradation verified (no crash, fallback UI intact)');
 
     assert.equal(errors.length, 0, '不应有任何 console/runtime 报错: ' + errors.join('; '));
     console.log('ALL AI ANALYSIS E2E TESTS PASSED WITH ZERO CONSOLE ERRORS');
