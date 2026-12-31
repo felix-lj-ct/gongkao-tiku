@@ -496,6 +496,18 @@ const Store = {
     const h = LS.get('drillHistory', []);
     return Array.isArray(h) ? h : [];
   },
+  aiReports: () => {
+    const raw = LS.get('aiReports', null);
+    if (typeof window !== 'undefined' && window.AIReports) return window.AIReports.normalizeReports(raw);
+    return raw && typeof raw === 'object' ? raw : { schemaVersion: 1, updatedAt: null, daily: {}, threeDay: {}, weekly: {}, biweekly: {}, monthly: {} };
+  },
+  setAiReports: raw => {
+    const norm = (typeof window !== 'undefined' && window.AIReports)
+      ? window.AIReports.normalizeReports(raw)
+      : (raw && typeof raw === 'object' ? raw : { schemaVersion: 1, updatedAt: null, daily: {}, threeDay: {}, weekly: {}, biweekly: {}, monthly: {} });
+    LS.set('aiReports', norm);
+    return norm;
+  },
   prefs: () => normalizePrefs(LS.get('prefs', null), LS.get('lastPaper', null)),
   setPref(section, val) {
     const p = Store.prefs();
@@ -1508,6 +1520,54 @@ const GhSync = {
     return { ok: true, exists: true, sha: r.data.sha, data: norm };
   },
 
+  // 只读拉取后端 AI 离线生成的 records/ai-reports.json（404 视为无报告，绝不写回）
+  async fetchAiReports(t) {
+    const empty = (typeof window !== 'undefined' && window.AIReports)
+      ? window.AIReports.emptyReports()
+      : { schemaVersion: 1, updatedAt: null, daily: {}, threeDay: {}, weekly: {}, biweekly: {}, monthly: {} };
+    if (!t || !t.ok) return { ok: false, changed: false, data: empty };
+    const dir = t.path && t.path.includes('/') ? t.path.slice(0, t.path.lastIndexOf('/')) : 'records';
+    const repPath = (dir ? dir + '/' : '') + 'ai-reports.json';
+    const encoded = repPath.split('/').map(encodeURIComponent).join('/');
+    const url = `https://api.github.com/repos/${encodeURIComponent(t.owner)}/${encodeURIComponent(t.repoName)}/contents/${encoded}`;
+    const r = await this.apiJson(url, { headers: this.headers(t.token), cache: 'no-store' });
+    if (r.status === 404) {
+      return { ok: true, exists: false, changed: false, data: empty };
+    }
+    if (!r.ok || !r.data) return { ok: false, changed: false, data: null };
+
+    let contentStr = '';
+    if (r.data.content && r.data.encoding !== 'none') {
+      try { contentStr = b64ToUtf8(r.data.content); } catch (e) { return { ok: false, changed: false, data: null }; }
+    } else if (r.data.encoding === 'none' || r.data.download_url || r.data.size > 0) {
+      try {
+        const dr = await fetch(url, {
+          headers: { ...this.headers(t.token), Accept: 'application/vnd.github.raw+json' },
+          cache: 'no-store',
+        });
+        if (!dr.ok) return { ok: false, changed: false, data: null };
+        contentStr = await dr.text();
+      } catch (e) {
+        return { ok: false, changed: false, data: null };
+      }
+    } else {
+      return { ok: false, changed: false, data: null };
+    }
+
+    if (!contentStr.trim()) return { ok: false, changed: false, data: null };
+    let parsed = null;
+    try { parsed = JSON.parse(contentStr); } catch (e) { return { ok: false, changed: false, data: null }; }
+    const valid = (typeof window !== 'undefined' && window.AIReports)
+      ? window.AIReports.isValidReportsPayload(parsed)
+      : (parsed && typeof parsed === 'object' && ('daily' in parsed || 'threeDay' in parsed || 'weekly' in parsed || 'biweekly' in parsed || 'monthly' in parsed));
+    if (!valid) return { ok: false, changed: false, data: null };
+
+    const prevText = Held.text(LS.key('aiReports'));
+    const norm = Store.setAiReports(parsed);
+    const changed = JSON.stringify(norm) !== prevText;
+    return { ok: true, exists: true, changed, data: norm };
+  },
+
   async pushSync(opts = {}) {
     const t = this.parseTarget();
     if (!t.ok) return { ok: false, message: t.error };
@@ -1571,7 +1631,7 @@ const GhSync = {
     };
   },
 
-  async pullSync() {
+  async pullSync(opts = {}) {
     const t = this.parseTarget();
     if (!t.ok) return { ok: false, message: t.error };
     const rf = await this.fetchRemoteFile(t);
@@ -1583,6 +1643,7 @@ const GhSync = {
       return { ok: false, message: '远端文件缺少有效学习记录字段（wrong / star / log / paper）。' };
     }
     const merged = this.mergeIntoLocal(rf.data);
+    if (opts && opts.withAiReports) await this.fetchAiReports(t).catch(() => {});
     if (!await settled()) return { ok: false, message: '云端记录已读到，但本机空间不足、没有全部存下。请先导出备份再重试。' };
     // 本机还有云端没有的内容时，仍算待同步
     const extra = this.snapshotFingerprint(merged) !== this.snapshotFingerprint(rf.data);
@@ -1617,6 +1678,7 @@ const GhSync = {
       || curPath === '/star'
       || curPath === '/stats'
       || curPath === '/history'
+      || curPath === '/ai'
       || curPath === '/kp'
       || curPath === '/account'
       || /^\/paper\/\d+$/.test(curPath);
@@ -1639,9 +1701,11 @@ const GhSync = {
       if (!safety.ok) return { ok: false, skipped: true, silent: true };
       const changed = this.snapshotFingerprint(before) !== this.snapshotFingerprint(merged);
       if (changed) { this.mergeIntoLocal(rf.data); await settled(); }
+      const aiRes = await this.fetchAiReports(t).catch(() => ({ changed: false }));
+      const anyChanged = changed || !!(aiRes && aiRes.changed);
       this.save({ lastSyncAt: Date.now(), lastAction: 'auto-pull', verified: true });
       syncNav();
-      if (changed && this.shouldRedrawAfterSilentPull()) {
+      if (anyChanged && this.shouldRedrawAfterSilentPull()) {
         nav();
       }
       return { ok: true, changed, silent: true };
@@ -3838,7 +3902,7 @@ function renderGhSync(v) {
       persistInputs();
       setBusy(true, '#ghPull', '拉取同步中…');
       setMsg('info', '正在从 GitHub 私有库读取进度并合并到本地…');
-      const res = await GhSync.pullSync();
+      const res = await GhSync.pullSync({ withAiReports: true });
       setBusy(false);
       feedback = { kind: res.ok ? 'ok' : 'err', text: res.message };
       toast(res.ok ? '拉取合并完成' : '拉取失败');
@@ -4897,557 +4961,17 @@ route(/^\/history$/, async v => {
   });
 });
 
-/* ---------------- AI分析（每日 / 每周 / 每月） ---------------- */
+/* ---------------- AI分析（纯展示层：每日 / 3日 / 每周 / 两周 / 每月） ---------------- */
 route(/^\/ai$/, async (v, m, q) => {
-  const AI = window.AIAnalysis;
-  if (!AI) {
+  if (!window.AIReports || !window.AIReports.renderRoute) {
     v.innerHTML = '<div class="empty"><p>AI分析模块未加载，请刷新页面重试。</p></div>';
     return;
   }
-
-  const allEntries = AI.collectAllEntries({
-    log: Store.log(),
-    drillHistory: Store.drillHistory(),
-    paperHistory: Store.paperHistory(),
-    wrong: Store.wrong(),
+  await window.AIReports.renderRoute(v, q, {
+    Store, D, getQ, getMat, wrapWide, retryImgs,
+    esc, fmt, MNAME, LETTERS,
+    setLeave: fn => { LEAVE = fn; },
   });
-  const wrongMap = Store.wrong();
-
-  const initMode = ['day', 'week', 'month'].includes(q.get('mode')) ? q.get('mode') : 'day';
-  const state = {
-    mode: initMode,
-    periodKey: q.get('p') || '',
-    report: null,
-    detailIdx: -1,
-    savedScrollY: 0,
-    detailEl: null,
-    keyHandler: null,
-    drawSeq: 0,
-    detailSeq: 0,
-    alive: true,
-    shardDegraded: false,
-  };
-
-  function defaultPeriodFor(mode) {
-    const list = AI.listAvailablePeriods(allEntries, mode);
-    if (list.length) return list[0];
-    return AI.periodKeyOf(todayKey(), mode);
-  }
-
-  if (!state.periodKey) state.periodKey = defaultPeriodFor(state.mode);
-
-  // 为当前周期内的记录补齐 loc 并按分片级容错加载题库分片
-  async function loadPeriodQuestions(entries, mode, periodKey) {
-    const sub = entries.filter(e => AI.periodKeyOf(e.d, mode) === periodKey);
-    let degraded = false;
-    const needLookupIds = sub.filter(e => e.loc == null && e.id != null);
-    if (needLookupIds.length) {
-      try {
-        const idx = await D.index();
-        const idToLoc = new Map();
-        for (const e of needLookupIds) {
-          if (!idToLoc.has(e.id)) {
-            const pos = idx.qids.indexOf(Number(e.id));
-            if (pos >= 0) idToLoc.set(e.id, idx.locs[pos]);
-          }
-        }
-        for (const e of needLookupIds) {
-          if (idToLoc.has(e.id)) e.loc = idToLoc.get(e.id);
-        }
-      } catch (err) {
-        degraded = true;
-      }
-    }
-    const locs = [...new Set(sub.map(e => e.loc).filter(l => l != null && Number.isInteger(l) && l >= 0))];
-    const qByLoc = new Map();
-    if (locs.length) {
-      const shardIds = [...new Set(locs.map(l => Math.floor(l / SHARD)))];
-      const settled = await Promise.allSettled(shardIds.map(k => D.shard(k)));
-      const shardMap = new Map();
-      settled.forEach((res, i) => {
-        if (res.status === 'fulfilled' && Array.isArray(res.value)) {
-          shardMap.set(shardIds[i], res.value);
-        } else {
-          degraded = true;
-        }
-      });
-      for (const loc of locs) {
-        const arr = shardMap.get(Math.floor(loc / SHARD));
-        const qObj = arr && arr[loc % SHARD];
-        if (qObj) qByLoc.set(loc, qObj);
-      }
-    }
-    return { qByLoc, degraded };
-  }
-
-  function deltaBadge(cur, prev, unit, invertGood) {
-    if (prev == null) return '<span class="ai-delta flat">首期</span>';
-    if (cur == null) return '';
-    const diff = cur - prev;
-    if (diff === 0) return '<span class="ai-delta flat">较上期持平</span>';
-    const good = invertGood ? diff < 0 : diff > 0;
-    const cls = good ? 'up' : 'down';
-    const sign = diff > 0 ? '+' : '';
-    if (invertGood) {
-      return `<span class="ai-delta ${cls}">较上期${diff < 0 ? '快' : '慢'} ${Math.abs(diff)} ${unit}</span>`;
-    }
-    return `<span class="ai-delta ${cls}">较上期 ${sign}${diff}${unit}</span>`;
-  }
-
-  function renderRhythmCard(rhythm) {
-    const bars = rhythm.bars || [];
-    const maxTotal = Math.max(1, ...bars.map(b => b.total));
-    if (rhythm.kind === 'mod') {
-      return `<div class="card ai-card">
-        <div class="ai-card-head"><h3>${esc(rhythm.title)}</h3><span>${esc(rhythm.subtitle)}</span></div>
-        <div class="ai-mod-bars">
-          ${bars.map(b => {
-            const acc = b.answered ? pct(b.correct, b.answered) : 0;
-            const w = Math.max(4, Math.round((b.total / maxTotal) * 100));
-            const color = MCOLOR[b.key] || '#3b6cf6';
-            return `<div class="ai-mod-row">
-              <div class="ai-mod-name"><i style="background:${color}"></i>${esc(b.label)}</div>
-              <div class="ai-mod-track"><b style="width:${w}%;background:${color}"></b></div>
-              <div class="ai-mod-val">${b.total} 题 · ${b.answered ? acc + '%' : '仅跳过'}</div>
-            </div>`;
-          }).join('')}
-        </div>
-      </div>`;
-    }
-    return `<div class="card ai-card">
-      <div class="ai-card-head"><h3>${esc(rhythm.title)}</h3><span>${esc(rhythm.subtitle)}</span></div>
-      <div class="ai-bars">
-        ${bars.map(b => {
-          const h = b.total ? Math.max(10, Math.round((b.total / maxTotal) * 100)) : 0;
-          const acc = b.answered ? pct(b.correct, b.answered) : null;
-          const tone = !b.total ? 'empty' : (acc == null ? 'skip' : (acc >= 75 ? 'ok' : acc >= 55 ? 'mid' : 'low'));
-          return `<div class="ai-bar-col" title="${esc(b.label)}${b.sub ? ' ' + esc(b.sub) : ''}：${b.total} 题${acc != null ? '，正确率 ' + acc + '%' : (b.total ? '（仅跳过）' : '')}">
-            <div class="ai-bar-num">${b.total || ''}</div>
-            <div class="ai-bar-track"><i class="${tone}" style="height:${h}%"></i></div>
-            <div class="ai-bar-lbl">${esc(b.label)}</div>
-            ${b.sub ? `<div class="ai-bar-sub">${esc(b.sub)}</div>` : ''}
-          </div>`;
-        }).join('')}
-      </div>
-    </div>`;
-  }
-
-  function renderWeaknessSection(weaknesses) {
-    if (!weaknesses.length) return '';
-    return `<div class="sec-title"><h3>薄弱点排行</h3><span>按子题型汇总，综合错误率、耗时与反复出错排序</span></div>
-    <div class="card tbl ai-weak-tbl">
-      <table>
-        <thead>
-          <tr>
-            <th>子题型</th>
-            <th>题量</th>
-            <th>答对/已答</th>
-            <th>跳过</th>
-            <th>正确率</th>
-            <th>单题均时</th>
-            <th>状态</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${weaknesses.map(w => {
-            const accCls = w.answered ? (w.accuracy < 60 ? 'bad' : w.accuracy < 75 ? 'warn' : 'ok') : 'muted';
-            return `<tr>
-              <td>
-                <div class="ai-wk-title"><i style="background:${MCOLOR[w.mod] || '#8d97a6'}"></i><b>${esc(w.type)}</b></div>
-                <div class="ai-wk-sub">${esc(w.modName)}</div>
-              </td>
-              <td>${w.total}</td>
-              <td>${w.correct}/${w.answered}</td>
-              <td>${w.skipped || '—'}</td>
-              <td><span class="ai-acc ${accCls}">${w.answered ? w.accuracy + '%' : '—'}</span></td>
-              <td>${w.avgSec != null ? w.avgSec + ' 秒' : '—'}</td>
-              <td>${w.flags.length ? w.flags.map(f => `<span class="tag ${f.includes('低') || f.includes('反复') ? 'red' : ''}">${esc(f)}</span>`).join(' ') : '<span class="tag green">稳定</span>'}</td>
-            </tr>`;
-          }).join('')}
-        </tbody>
-      </table>
-    </div>`;
-  }
-
-  function renderSuggestionsSection(suggestions) {
-    if (!suggestions.length) {
-      return `<div class="sec-title"><h3>针对性练习建议</h3><span>依据本周期客观数据生成</span></div>
-      <div class="card ai-card ai-ok-note">本周期已答题型均未触发低正确率、跳过或明显超时预警，可继续保持现有节奏并做套卷限时训练。</div>`;
-    }
-    return `<div class="sec-title"><h3>针对性练习建议</h3><span>聚焦本周期薄弱题型，点击可直接进入对应专项</span></div>
-    <div class="grid g2 ai-sugg-grid">
-      ${suggestions.map(s => `<div class="card ai-sugg">
-        <div class="ai-sugg-top">
-          <span class="tag blue">${esc(s.modName)}</span>
-          <h4>${esc(s.type)}</h4>
-        </div>
-        <div class="ai-sugg-ev">${esc(s.evidence)}</div>
-        <div class="ai-sugg-plan">${esc(s.plan)}</div>
-        <div class="ai-sugg-steps"><b>方法要点：</b>${esc(s.steps)}</div>
-        <div class="ai-sugg-foot">
-          <span class="ai-src">${esc(s.source)}</span>
-          <a class="btn sm primary" href="${esc(s.drillHref)}">去专项练习</a>
-        </div>
-      </div>`).join('')}
-    </div>`;
-  }
-
-  function renderReviewList(reviewItems) {
-    if (!reviewItems.length) {
-      return `<div class="sec-title"><h3>错题与跳过题复盘</h3><span>0 题</span></div>
-      <div class="card ai-card ai-ok-note">本周期没有错题或跳过题。</div>`;
-    }
-    return `<div class="sec-title"><h3>错题与跳过题复盘</h3><span>共 ${reviewItems.length} 题，点击任意行查看原题与完整方法论</span></div>
-    <div class="ai-rlist" id="aiRlist">
-      ${reviewItems.map((item, i) => {
-        const mColor = MCOLOR[item.m] || '#8d97a6';
-        const statusTag = item.skipped
-          ? '<span class="tag">已跳过</span>'
-          : `<span class="tag red">选 ${esc(item.pick || '—')} / 正解 ${esc(item.ans || '—')}</span>`;
-        const secStr = item.sec != null ? `${item.sec} 秒` : '—';
-        const qidStr = item.id != null ? `#${item.id}` : (item.loc != null ? `位 ${item.loc}` : '—');
-        const stemBrief = item.q ? AI.stripHtml(item.q.s).slice(0, 72) : '';
-        return `<div class="card ai-rrow" data-ridx="${i}" tabindex="0" role="button">
-          <div class="ai-rrow-head">
-            <span class="ai-rno">${i + 1}</span>
-            <span class="ai-rqid">${esc(qidStr)}</span>
-            <span class="ai-rmod"><i style="background:${mColor}"></i>${esc(MNAME[item.m] || '其他')}</span>
-            <span class="tag blue">${esc(item.det.label)}</span>
-            ${item.det.corrected ? `<span class="ai-corr" title="已按题干特征校正，原标签：${esc(item.det.rawLabel)}">原标:${esc(item.det.rawLabel)}</span>` : ''}
-            ${statusTag}
-            <span class="ai-rsec">用时 ${esc(secStr)}</span>
-            <button type="button" class="btn sm ai-view-btn" data-ridx="${i}">看原题</button>
-          </div>
-          ${stemBrief ? `<div class="ai-rstem">${esc(stemBrief)}${item.q && AI.stripHtml(item.q.s).length > 72 ? '…' : ''}</div>` : ''}
-          <div class="ai-rmeta">
-            <div><b>3 秒判型：</b>${esc(item.det.method.signal)}</div>
-            <div><b>解法摘要：</b>${esc(item.det.method.steps)}</div>
-            <div class="ai-rsrc">出处：${esc(item.det.method.source)}</div>
-          </div>
-        </div>`;
-      }).join('')}
-    </div>`;
-  }
-
-  function closeDetail() {
-    if (state.detailEl) {
-      state.detailEl.remove();
-      state.detailEl = null;
-    }
-    if (state.keyHandler) {
-      document.removeEventListener('keydown', state.keyHandler, true);
-      state.keyHandler = null;
-    }
-    state.detailIdx = -1;
-    document.body.classList.remove('ai-detail-open');
-    window.scrollTo(0, state.savedScrollY || 0);
-  }
-
-  async function openDetail(idx) {
-    const report = state.report;
-    if (!report || !report.reviewItems.length) return;
-    const clamped = Math.max(0, Math.min(report.reviewItems.length - 1, idx));
-    if (!state.detailEl) {
-      state.savedScrollY = window.scrollY || document.documentElement.scrollTop || 0;
-      const overlay = document.createElement('div');
-      overlay.className = 'ai-detail-overlay';
-      overlay.id = 'aiDetailOverlay';
-      document.body.appendChild(overlay);
-      document.body.classList.add('ai-detail-open');
-      state.detailEl = overlay;
-      state.keyHandler = e => {
-        if (!state.detailEl || !state.detailEl.isConnected) return;
-        const tag = (e.target && e.target.tagName || '').toUpperCase();
-        if (tag === 'INPUT' || tag === 'TEXTAREA') return;
-        if (e.key === 'Escape') {
-          e.preventDefault();
-          e.stopPropagation();
-          closeDetail();
-        } else if (e.key === 'ArrowLeft' && state.detailIdx > 0) {
-          e.preventDefault();
-          openDetail(state.detailIdx - 1);
-        } else if (e.key === 'ArrowRight' && state.detailIdx < report.reviewItems.length - 1) {
-          e.preventDefault();
-          openDetail(state.detailIdx + 1);
-        }
-      };
-      document.addEventListener('keydown', state.keyHandler, true);
-    }
-
-    state.detailIdx = clamped;
-    const reqDetailSeq = ++state.detailSeq;
-    const item = report.reviewItems[clamped];
-    const total = report.reviewItems.length;
-    const overlay = state.detailEl;
-
-    let q = item.q;
-    let loadFailed = false;
-    if (!q && item.loc != null) {
-      try {
-        q = await getQ(item.loc);
-        item.q = q;
-      } catch (err) {
-        loadFailed = true;
-      }
-    }
-    let mat = '';
-    if (q) {
-      try { mat = await getMat(q); } catch (err) { mat = ''; }
-    }
-    if (!state.alive || reqDetailSeq !== state.detailSeq || !state.detailEl || !state.detailEl.isConnected) return;
-    const det = item.det;
-    const method = det.method;
-    const ans = item.ans || (q ? q.a : '');
-    const pick = item.skipped ? '' : (item.pick || '');
-
-    overlay.innerHTML = `<div class="ai-detail-shell" role="dialog" aria-modal="true" aria-label="原题与方法论复盘">
-      <div class="ai-detail-bar">
-        <button type="button" class="btn sm" id="aiBackBtn">← 返回AI分析</button>
-        <div class="ai-detail-ttl">
-          <b>${esc(det.label)}</b>
-          <span>第 ${clamped + 1} / ${total} 题${item.id != null ? ' · #' + item.id : ''}</span>
-        </div>
-        <div class="spacer"></div>
-        <div class="ai-detail-nav">
-          <button type="button" class="btn sm" id="aiPrevBtn" ${clamped <= 0 ? 'disabled' : ''}>上一题</button>
-          <button type="button" class="btn sm" id="aiNextBtn" ${clamped >= total - 1 ? 'disabled' : ''}>下一题</button>
-        </div>
-      </div>
-      <div class="ai-detail-body" id="aiDetailBody">
-        <div class="ai-detail-inner">
-          <section class="card ai-method-box">
-            <div class="ai-method-head">
-              <span class="tag blue">${esc(MNAME[item.m] || '行测')}</span>
-              <h4>${esc(det.label)}</h4>
-              ${det.corrected ? `<span class="ai-corr">原标签：${esc(det.rawLabel)}</span>` : ''}
-              <span class="spacer"></span>
-              ${item.skipped ? '<span class="tag">已跳过</span>' : `<span class="tag red">所选 ${esc(pick || '—')} · 正解 ${esc(ans || '—')}</span>`}
-              ${item.sec != null ? `<span class="tag">用时 ${item.sec} 秒</span>` : ''}
-            </div>
-            <div class="ai-method-grid">
-              <div><b>3 秒判型信号</b><p>${esc(method.signal)}</p></div>
-              <div><b>标准解法步骤</b><p>${esc(method.steps)}</p></div>
-              <div><b>方法论出处</b><p>${esc(method.source)}</p></div>
-            </div>
-            <details class="ai-method-details">
-              <summary>展开方法论详情（排查清单与步骤）</summary>
-              <ul>${(method.details || []).map(d => `<li>${esc(d)}</li>`).join('')}</ul>
-            </details>
-          </section>
-
-          <section class="card ai-qbox">
-            <div class="ai-sec-lbl">原题与选项</div>
-            ${q ? `
-              ${mat ? `<div class="ai-mat">${mat}</div>` : ''}
-              <div class="stem">${q.s.replace(/\n/g, '<br>')}</div>
-              <div class="opts">
-                ${q.o.map((o, k) => {
-                  const L = (q.L && q.L[k]) || LETTERS[k];
-                  const isAns = ans && ans.includes(L);
-                  const isPick = pick && pick.includes(L);
-                  let cls = 'opt locked';
-                  if (isAns) cls += ' right';
-                  else if (isPick) cls += ' wrong';
-                  const mark = isAns && isPick ? '正解 / 所选' : isAns ? '正解' : isPick ? '所选' : '';
-                  const plain = !o || o.replace(/<[^>]+>/g, '').trim() === L;
-                  return `<div class="${cls}"><span class="k">${L}</span><span class="v">${plain ? '<i class="muted">（见图）</i>' : o}</span>${mark ? `<span class="mark">${mark}</span>` : ''}</div>`;
-                }).join('')}
-              </div>
-            ` : `<p class="muted">${loadFailed ? '原题分片加载失败，请稍后重试。' : '未定位到该题的本地题库分片数据。'}</p>`}
-          </section>
-
-          <section class="card ai-expbox">
-            <div class="ai-sec-lbl">原题解析</div>
-            <div class="ai-exp-body">${q && q.e ? q.e.replace(/\n/g, '<br>') : `<i class="muted">${loadFailed ? '（原题分片加载失败，暂无法显示解析）' : '（本题无官方解析）'}</i>`}</div>
-          </section>
-        </div>
-      </div>
-    </div>`;
-
-    const bodyEl = $('#aiDetailBody', overlay);
-    wrapWide(bodyEl);
-    retryImgs(bodyEl);
-    bodyEl.scrollTop = 0;
-
-    $('#aiBackBtn', overlay).onclick = closeDetail;
-    $('#aiPrevBtn', overlay).onclick = () => { if (clamped > 0) openDetail(clamped - 1); };
-    $('#aiNextBtn', overlay).onclick = () => { if (clamped < total - 1) openDetail(clamped + 1); };
-  }
-
-  // 离开 /ai 路由时自动清理覆盖层并终止旧异步渲染
-  LEAVE = () => {
-    state.alive = false;
-    state.drawSeq++;
-    state.detailSeq++;
-    if (state.detailEl) {
-      state.detailEl.remove();
-      state.detailEl = null;
-    }
-    if (state.keyHandler) {
-      document.removeEventListener('keydown', state.keyHandler, true);
-      state.keyHandler = null;
-    }
-    document.body.classList.remove('ai-detail-open');
-  };
-
-  async function draw() {
-    const seq = ++state.drawSeq;
-    const reqMode = state.mode;
-    const reqPeriod = state.periodKey;
-    const periods = AI.listAvailablePeriods(allEntries, reqMode);
-    const hasCurrent = periods.includes(reqPeriod);
-    const latestKey = periods[0] || '';
-
-    const modeTabs = [
-      ['day', '每日AI分析'],
-      ['week', '每周AI分析'],
-      ['month', '每月AI分析'],
-    ];
-
-    const selectOpts = periods.length
-      ? (hasCurrent ? periods : [state.periodKey, ...periods])
-          .map(k => `<option value="${esc(k)}" ${k === state.periodKey ? 'selected' : ''}>${esc(AI.formatPeriodLabel(k, state.mode))}${periods.includes(k) ? '' : '（无记录）'}</option>`)
-          .join('')
-      : `<option value="${esc(state.periodKey)}" selected>${esc(AI.formatPeriodLabel(state.periodKey, state.mode))}（无记录）</option>`;
-
-    v.innerHTML = `<div class="ai-page">
-      <div class="ai-head">
-        <div>
-          <h1 class="pg">AI分析</h1>
-          <p class="sub">基于本地作答记录与内置行测方法论库生成日、周、月薄弱点定位与错题解法复盘。</p>
-        </div>
-        <div class="ai-tabs" role="tablist">
-          ${modeTabs.map(([k, lbl]) => `<button type="button" class="ai-tab ${state.mode === k ? 'on' : ''}" data-mode="${k}" role="tab" aria-selected="${state.mode === k}">${lbl}</button>`).join('')}
-        </div>
-      </div>
-
-      <div class="card ai-pctrl">
-        <button type="button" class="btn sm" id="aiPrevPeriod">上一期</button>
-        <select id="aiPeriodSel" class="ai-psel" aria-label="选择分析周期">${selectOpts}</select>
-        ${state.mode === 'day' ? `<input type="date" id="aiDatePick" class="ai-date" value="${esc(state.periodKey)}" aria-label="选择日期" />` : ''}
-        <button type="button" class="btn sm" id="aiNextPeriod">下一期</button>
-        ${latestKey && state.periodKey !== latestKey ? `<button type="button" class="btn sm ghost" id="aiLatestPeriod">最近有记录</button>` : ''}
-      </div>
-
-      <div id="aiContent"><div class="empty"><p>正在分析作答记录…</p></div></div>
-    </div>`;
-
-    $$('.ai-tab', v).forEach(b => b.onclick = () => {
-      const nextMode = b.dataset.mode;
-      if (nextMode === state.mode) return;
-      state.mode = nextMode;
-      state.periodKey = defaultPeriodFor(nextMode);
-      draw();
-    });
-    $('#aiPrevPeriod', v).onclick = () => {
-      state.periodKey = AI.shiftPeriodKey(state.periodKey, state.mode, -1);
-      draw();
-    };
-    $('#aiNextPeriod', v).onclick = () => {
-      state.periodKey = AI.shiftPeriodKey(state.periodKey, state.mode, 1);
-      draw();
-    };
-    $('#aiPeriodSel', v).onchange = e => {
-      state.periodKey = e.target.value;
-      draw();
-    };
-    const datePick = $('#aiDatePick', v);
-    if (datePick) {
-      datePick.onchange = e => {
-        if (e.target.value) {
-          state.periodKey = e.target.value;
-          draw();
-        }
-      };
-    }
-    const latestBtn = $('#aiLatestPeriod', v);
-    if (latestBtn) {
-      latestBtn.onclick = () => {
-        state.periodKey = latestKey;
-        draw();
-      };
-    }
-
-    const { qByLoc, degraded } = await loadPeriodQuestions(allEntries, reqMode, reqPeriod);
-    if (!state.alive || seq !== state.drawSeq || !v.isConnected) return;
-    state.shardDegraded = degraded;
-    const report = AI.buildPeriodReport({
-      entries: allEntries,
-      mode: reqMode,
-      periodKey: reqPeriod,
-      qByLoc,
-      wrongMap,
-    });
-    state.report = report;
-
-    const content = $('#aiContent', v);
-    if (!content) return;
-
-    if (!report.metrics.total) {
-      content.innerHTML = `<div class="card ai-empty">
-        <div class="big">○</div>
-        <p>${esc(report.periodLabel)} 暂无作答记录。</p>
-        <div class="row" style="justify-content:center">
-          ${latestKey ? `<button type="button" class="btn primary" id="aiJumpLatest">查看最近有记录的周期（${esc(AI.formatPeriodLabel(latestKey, state.mode))}）</button>` : '<a class="btn primary" href="#/drill">去专项练习</a>'}
-        </div>
-      </div>`;
-      const jb = $('#aiJumpLatest', content);
-      if (jb) jb.onclick = () => { state.periodKey = latestKey; draw(); };
-      return;
-    }
-
-    const m = report.metrics;
-    const pm = report.prevMetrics;
-    const showCompare = state.mode === 'week' || state.mode === 'month';
-
-    content.innerHTML = `
-      <div class="statgrid ai-kpis">
-        <div class="statbox">
-          <span>总题量</span>
-          <b>${fmt(m.total)}</b>
-          <div class="ai-kpi-sub">已答 ${m.answered} · 跳过 ${m.skipped}</div>
-        </div>
-        <div class="statbox">
-          <span>正确率</span>
-          <b>${m.accuracy != null ? m.accuracy + '%' : '—'}</b>
-          <div class="ai-kpi-sub">${showCompare ? deltaBadge(m.accuracy, pm ? pm.accuracy : null, '%', false) : `答对 ${m.correct} / ${m.answered}`}</div>
-        </div>
-        <div class="statbox">
-          <span>单题均时</span>
-          <b>${m.avgSec != null ? m.avgSec + ' 秒' : '—'}</b>
-          <div class="ai-kpi-sub">${showCompare ? deltaBadge(m.avgSec, pm ? pm.avgSec : null, '秒', true) : (m.answeredSecCnt ? `按已答 ${m.answered} 题计算` : '暂无用时记录')}</div>
-        </div>
-        <div class="statbox">
-          <span>总耗时</span>
-          <b>${m.totalSec ? AI.formatShortDuration(m.totalSec) : '—'}</b>
-          <div class="ai-kpi-sub">${showCompare && report.prevLabel ? `对比期：${esc(report.prevLabel)}` : esc(report.periodLabel)}</div>
-        </div>
-      </div>
-
-      ${renderRhythmCard(report.rhythm)}
-      ${renderWeaknessSection(report.weaknesses)}
-      ${renderSuggestionsSection(report.suggestions)}
-      ${renderReviewList(report.reviewItems)}
-    `;
-
-    const rlist = $('#aiRlist', content);
-    if (rlist) {
-      rlist.onclick = e => {
-        const row = e.target.closest('[data-ridx]');
-        if (!row) return;
-        openDetail(Number(row.dataset.ridx));
-      };
-      rlist.onkeydown = e => {
-        if (e.key !== 'Enter' && e.key !== ' ') return;
-        const row = e.target.closest('.ai-rrow');
-        if (!row) return;
-        e.preventDefault();
-        openDetail(Number(row.dataset.ridx));
-      };
-    }
-  }
-
-  await draw();
 });
 
 /* ---------------- 随机练习 ---------------- */
