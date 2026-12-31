@@ -276,6 +276,10 @@ button.timer:disabled:before{display:none}
 .run .opt .k{margin-top:0}
 @media (min-width:700px){
   .run .opts.two-col{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 10px}
+  .run .opts.two-col .opt{height:100%}
+  .run .opts.two-col .opt .v{overflow:hidden}
+  .run .opts.two-col .opt img{max-width:100%;max-height:145px;width:auto;height:auto;object-fit:contain}
+  .has-mat .opts.two-col .opt img{max-height:110px}
 }
 #qbox{min-height:100%;background:#fff;display:flex;flex-direction:column}
 #qbox .qcard{width:100%;flex:1}

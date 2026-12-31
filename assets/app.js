@@ -3980,11 +3980,30 @@ route(/^\/run$/, async v => {
 
   function useTwoColOpts(q, hasMat) {
     if (!q || !Array.isArray(q.o) || q.o.length !== 4) return false;
-    const limit = hasMat ? 16 : 28;
+    const anyImg = q.o.some(o => /<img\b/i.test(o || ''));
+    const limit = anyImg ? (hasMat ? 12 : 24) : (hasMat ? 16 : 28);
     return q.o.every(o => {
-      if (!o || /<(img|table|br)\b/i.test(o)) return false;
-      const plain = o.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
-      return plain.length > 0 && plain.length <= limit;
+      if (!o || /<table\b/i.test(o)) return false;
+      const trimmed = o.replace(/(?:<br\s*\/?>|\s|&nbsp;)+(?=<\/p>\s*$|$)/gi, '');
+      const brCount = (trimmed.match(/<br\b/gi) || []).length;
+      const pCount = (trimmed.match(/<p\b/gi) || []).length;
+      if (!anyImg && brCount > 0) return false;
+      if (brCount > 1 || pCount > 2) return false;
+      const plain = o.replace(/<[^>]+>/g, '').replace(/&nbsp;/gi, ' ').replace(/\s+/g, ' ').trim();
+      const hasImg = /<img\b/i.test(o);
+      if (!hasImg && plain.length === 0) return false;
+      if (plain.length > limit) return false;
+      if (hasImg) {
+        const wide = [...o.matchAll(/<img\b[^>]*>/gi)].some(m => {
+          const wm = m[0].match(/\bwidth\s*=\s*["']?(\d+)/i);
+          const hm = m[0].match(/\bheight\s*=\s*["']?(\d+)/i);
+          if (!wm || !hm) return false;
+          const w = parseInt(wm[1], 10), h = parseInt(hm[1], 10);
+          return w > 420 && h > 0 && w / h > 2.5;
+        });
+        if (wide) return false;
+      }
+      return true;
     });
   }
 
@@ -4030,6 +4049,28 @@ route(/^\/run$/, async v => {
       <div class="kbd">快捷键：A–H 选择 · ← → 翻页 · 空格下一题</div>
     </div>`;
     wrapWide(box);
+    const optsEl = $('#opts', box);
+    if (twoCol && optsEl) {
+      const imgs = $$('img', optsEl);
+      if (imgs.length) {
+        const checkWide = () => {
+          if (!optsEl.isConnected || !optsEl.classList.contains('two-col')) return;
+          const colW = optsEl.clientWidth > 0 ? (optsEl.clientWidth - 10) / 2 - 58 : 0;
+          const tooWide = imgs.some(im => {
+            const nw = im.naturalWidth, nh = im.naturalHeight;
+            if (!nw || !nh) return false;
+            if (nw > 420 && nw / nh > 2.5) return true;
+            if (colW > 120 && nw > colW * 1.85 && nw / nh > 2.0) return true;
+            return false;
+          });
+          if (tooWide) optsEl.classList.remove('two-col');
+        };
+        imgs.forEach(im => {
+          if (!im.complete) im.addEventListener('load', checkWide, { once: true });
+        });
+        checkWide();
+      }
+    }
     const syncOk = () => { const b = $('#ok'); if (b) { const s = RUN.ans[i] || ''; b.textContent = s ? `确认答案（${s}）` : '确认答案'; b.disabled = !s; } };
     syncOk();
     drawBars();

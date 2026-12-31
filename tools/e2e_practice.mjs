@@ -682,34 +682,72 @@ await test('B16 默认开启草稿板持久化、切题自动展开且不阻挡�
   assert.deepEqual(p.errors, []);
 });
 
-await test('B17 iPad 1024×768 / 1180×820 一屏看全题干与全部选项，短选项 2×2 / 长选项单列', async () => {
-  // 1024×768 4:3 横屏
-  const p = await open({ width: 1024, height: 768 });
-  await start(p, [4052, 213, 6482], { judge: 'each' });
-  const checkFit = () => p.evaluate(() => {
-    const rq = document.querySelector('#rq').getBoundingClientRect();
+await test('B17 iPad 1024×768 / 1024×670 / 1180×820 一屏看全题干与全部选项，短选项/含图短选项 2×2，宽图与长文本单列', async () => {
+  const waitImgs = page => page.evaluate(() => Promise.all(
+    [...document.querySelectorAll('#opts img')].map(im => im.complete ? 0 : new Promise(r => { im.onload = im.onerror = r; }))
+  ));
+  const checkFit = page => page.evaluate(() => {
+    const rqEl = document.querySelector('#rq');
+    const rq = rqEl.getBoundingClientRect();
     const stem = document.querySelector('.stem').getBoundingClientRect();
-    const opts = [...document.querySelectorAll('.opt')];
-    const last = opts[opts.length - 1].getBoundingClientRect();
+    const opts = [...document.querySelectorAll('.opt')].map(el => el.getBoundingClientRect());
+    const lastBottom = Math.max(...opts.map(r => r.bottom));
     const twoCol = document.querySelector('#opts').classList.contains('two-col');
-    return { fit: stem.top >= rq.top - 1 && last.bottom <= rq.bottom + 1, twoCol, n: opts.length };
+    const overflowX = rqEl.scrollWidth > rqEl.clientWidth + 1;
+    let overlap = false;
+    for (let i = 0; i < opts.length; i++) {
+      for (let j = i + 1; j < opts.length; j++) {
+        const a = opts[i], b = opts[j];
+        if (a.left < b.right - 1 && a.right > b.left + 1 && a.top < b.bottom - 1 && a.bottom > b.top + 1) overlap = true;
+      }
+    }
+    return { fit: stem.top >= rq.top - 1 && lastBottom <= rq.bottom + 1, twoCol, overflowX, overlap, n: opts.length };
   });
 
+  // 1024×768 4:3 横屏
+  const p = await open({ width: 1024, height: 768 });
+  await start(p, [4052, 213, 6482, 18654, 65], { judge: 'each' });
+
   // 4052: 6句语句排序 + 短选项 -> 2×2 且一屏全显
-  const r1 = await checkFit();
+  const r1 = await checkFit(p);
   assert.equal(r1.twoCol, true, '语句排序短选项应启用 2×2 网格');
   assert.equal(r1.fit, true, '1024×768 下语句排序应一屏看全题干和 4 个选项');
 
   // 213: 判断推理中等选项 -> 2×2 且一屏全显
   await click(p, '#next'); await at(p, 2);
-  const r2 = await checkFit();
+  const r2 = await checkFit(p);
   assert.equal(r2.twoCol, true, '中等长度选项应启用 2×2 网格');
   assert.equal(r2.fit, true, '1024×768 下常规判断推理应一屏看全');
 
-  // 6482: 超长选项 (>80字) -> 回退单列
+  // 6482: 含小图短选项（尊/卣/瓿/瓶）-> 2×2 网格、无重叠、无横向溢出、一屏看全
   await click(p, '#next'); await at(p, 3);
-  const r3 = await checkFit();
-  assert.equal(r3.twoCol, false, '超长选项应自动回退单列');
+  await waitImgs(p);
+  const r3 = await checkFit(p);
+  assert.equal(r3.twoCol, true, '含小图短选项应启用 2×2 网格');
+  assert.equal(r3.overlap, false, '含图 2×2 选项不得重叠');
+  assert.equal(r3.overflowX, false, '含图 2×2 选项不得横向溢出');
+  assert.equal(r3.fit, true, '1024×768 下含图短选项应一屏看全');
+
+  // 18654: 超宽横图选项 (500×46) -> 自动回退单列
+  await click(p, '#next'); await at(p, 4);
+  await waitImgs(p);
+  const r4w = await checkFit(p);
+  assert.equal(r4w.twoCol, false, '超宽横图选项应自动回退单列');
+
+  // 65: 超长纯文本选项 (72字) -> 自动回退单列
+  await click(p, '#next'); await at(p, 5);
+  const r5 = await checkFit(p);
+  assert.equal(r5.twoCol, false, '超长纯文本选项应自动回退单列');
+
+  // 1024×670 (iPad Safari 地址栏占位) 含图短选项仍一屏看全、无重叠无溢出
+  const p670 = await open({ width: 1024, height: 670 });
+  await start(p670, [6482], { judge: 'each' });
+  await waitImgs(p670);
+  const r670 = await checkFit(p670);
+  assert.equal(r670.twoCol, true, '1024×670 下含图短选项应启用 2×2 网格');
+  assert.equal(r670.overlap, false, '1024×670 下含图 2×2 选项不得重叠');
+  assert.equal(r670.overflowX, false, '1024×670 下含图 2×2 选项不得横向溢出');
+  assert.equal(r670.fit, true, '1024×670 下含图短选项应一屏看全');
 
   // 1180×820 宽横屏资料分析分屏题 -> 分屏 + 2×2 + 一屏全显
   const p2 = await open(PAD_H);
@@ -729,6 +767,7 @@ await test('B17 iPad 1024×768 / 1180×820 一屏看全题干与全部选项，�
   assert.equal(r4.twoCol, true);
   assert.equal(r4.fit, true, '1180×820 下资料分析题应一屏看全');
   assert.deepEqual(p.errors, []);
+  assert.deepEqual(p670.errors, []);
   assert.deepEqual(p2.errors, []);
 });
 
