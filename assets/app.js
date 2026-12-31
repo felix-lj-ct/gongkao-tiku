@@ -2842,15 +2842,98 @@ const wayCard = (t, d, href, btn) => `<div class="card" style="padding:18px">
   <p style="margin:0 0 14px;font-size:12.5px;color:var(--ink2);line-height:1.7;min-height:42px">${d}</p>
   <a class="btn sm" href="${href}">${btn} →</a></div>`;
 
+/* ---------------- 多选筛选工具 ---------------- */
+function toFilterArr(val, { numeric = false } = {}) {
+  if (val == null || val === '' || val === 'all') return [];
+  const raw = Array.isArray(val) ? val : String(val).split(',');
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    if (item == null) continue;
+    const s = String(item).trim();
+    if (!s || s === 'all') continue;
+    const v = numeric ? Number(s) : s;
+    if (numeric && !Number.isFinite(v)) continue;
+    if (seen.has(v)) continue;
+    seen.add(v);
+    out.push(v);
+  }
+  return out;
+}
+function toggleFilterArr(arr, val, { numeric = false } = {}) {
+  if (val === 'all' || val == null || val === '') return [];
+  const v = numeric ? Number(val) : String(val);
+  if (numeric && !Number.isFinite(v)) return arr.slice();
+  return arr.includes(v) ? arr.filter(x => x !== v) : [...arr, v];
+}
+function fmtMultiLabel(vals, unit, mapFn) {
+  if (!vals || !vals.length) return '';
+  const labels = vals.map(v => (mapFn ? mapFn(v) : String(v))).filter(Boolean);
+  if (!labels.length) return '';
+  if (labels.length <= 2) return labels.join('、');
+  return `${labels.slice(0, 2).join('、')}等${labels.length}${unit}`;
+}
+function renderFilterBar(parts, clearId = 'fclear') {
+  const active = parts.filter(x => x && x.text);
+  if (!active.length) return '';
+  return `<div class="fbar">
+    <div class="fsum">${active.map(x => `<span class="ftag"><b>${esc(x.label)}</b><span>${esc(x.text)}</span></span>`).join('')}</div>
+    <button type="button" class="btn ghost sm fclear" id="${clearId}">清空筛选</button>
+  </div>`;
+}
+function renderMultiChips(group, items, selected, { allLabel = '全部', limit = 0, expanded = false, id = '' } = {}) {
+  const selSet = new Set(selected);
+  const canFold = limit > 0 && items.length > limit;
+  const hiddenCount = canFold && !expanded
+    ? items.reduce((acc, it, idx) => acc + (idx >= limit && !selSet.has(it.v) ? 1 : 0), 0)
+    : 0;
+  const chipsHtml = [
+    `<button type="button" class="chip ${selSet.size === 0 ? 'on' : ''}" data-g="${group}" data-v="all">${esc(allLabel)}</button>`,
+    ...items.map((it, idx) => {
+      const on = selSet.has(it.v);
+      const extra = canFold && idx >= limit ? ' extra' : '';
+      return `<button type="button" class="chip${on ? ' on' : ''}${extra}" data-g="${group}" data-v="${esc(it.v)}">${esc(it.label)}${it.cnt != null ? `<span class="c">${fmt(it.cnt)}</span>` : ''}</button>`;
+    }),
+  ];
+  if (canFold && (expanded || hiddenCount > 0)) {
+    chipsHtml.push(`<button type="button" class="chip-more" data-expand="${group}" aria-expanded="${expanded ? 'true' : 'false'}">${expanded ? '收起' : `展开全部（+${hiddenCount}）`}</button>`);
+  }
+  return `<div class="chips${canFold && !expanded ? ' collapsed' : ''}"${id ? ` id="${id}"` : ''}>${chipsHtml.join('')}</div>`;
+}
+const filterLabel = (text, count) => `<label>${esc(text)}${count ? `<i class="fcnt">${count}</i>` : ''}</label>`;
+
 /* ---------------- 套卷列表 ---------------- */
 route(/^\/papers$/, async (v, m, q) => {
   const [data, meta] = await Promise.all([D.papers(), D.meta()]);
   const P = data.papers, prog = Store.paperP();
-  let fy = q.get('y') || 'all', fr = q.get('r') || 'all';
+  let fy = toFilterArr(q.get('y'), { numeric: true });
+  let fr = toFilterArr(q.get('r'));
+  const expanded = { r: false };
   const years = [...new Set(P.map(p => p.y))].sort((a, b) => b - a);
+  const yearItems = years.map(y => ({ v: y, label: String(y) }));
+  const regionItems = meta.regions.map(r => ({ v: r.r, label: r.r, cnt: r.n }));
+
+  function syncUrl() {
+    const next = (fy.length || fr.length)
+      ? `#/papers?y=${encodeURIComponent(fy.length ? fy.join(',') : 'all')}&r=${encodeURIComponent(fr.length ? fr.join(',') : 'all')}`
+      : '#/papers';
+    if (location.hash !== next) history.replaceState(null, '', next);
+  }
+
+  function drawFilters() {
+    const bar = renderFilterBar([
+      { label: '年份', text: fmtMultiLabel(fy, '年') },
+      { label: '地区', text: fmtMultiLabel(fr, '地') },
+    ]);
+    $('#pfilters').innerHTML = `
+      ${bar}
+      <div class="frow">${filterLabel('年份', fy.length)}${renderMultiChips('y', yearItems, fy, { id: 'fy' })}</div>
+      <div class="frow">${filterLabel('地区', fr.length)}${renderMultiChips('r', regionItems, fr, { id: 'fr', limit: 10, expanded: expanded.r })}</div>`;
+  }
 
   function draw() {
-    const arr = P.filter(p => (fy === 'all' || p.y == fy) && (fr === 'all' || p.r === fr));
+    const ySet = new Set(fy), rSet = new Set(fr);
+    const arr = P.filter(p => (!ySet.size || ySet.has(p.y)) && (!rSet.size || rSet.has(p.r)));
     $('#plist').innerHTML = arr.length ? arr.map(p => {
       const pr = prog[p.i], done = pr && pr.done;
       const dn = pr ? countAns(pr.ans) : 0;
@@ -2868,22 +2951,32 @@ route(/^\/papers$/, async (v, m, q) => {
 
   v.innerHTML = `
     <h1 class="pg">套卷练习</h1>
-    <p class="sub">按真实试卷做题：可选整卷模考（交卷后统一判分），也可只做某一模块。</p>
-    <div class="card filters">
-      <div class="frow"><label>年份</label><div class="chips" id="fy">
-        <button class="chip ${fy === 'all' ? 'on' : ''}" data-v="all">全部</button>
-        ${years.map(y => `<button class="chip ${fy == y ? 'on' : ''}" data-v="${y}">${y}</button>`).join('')}
-      </div></div>
-      <div class="frow"><label>地区</label><div class="chips" id="fr">
-        <button class="chip ${fr === 'all' ? 'on' : ''}" data-v="all">全部</button>
-        ${meta.regions.map(r => `<button class="chip ${fr === r.r ? 'on' : ''}" data-v="${esc(r.r)}">${esc(r.r)}<span class="c">${r.n}</span></button>`).join('')}
-      </div></div>
-    </div>
+    <p class="sub">按真实试卷做题：可选整卷模考（交卷后统一判分），也可只做某一模块。年份和地区支持多选。</p>
+    <div class="card filters" id="pfilters"></div>
     <div class="sec-title" style="margin:0 0 10px"><h3 style="font-size:14px" id="cnt"></h3></div>
     <div class="plist" id="plist"></div>`;
 
-  $('#fy').onclick = e => { const b = e.target.closest('.chip'); if (!b) return; fy = b.dataset.v; location.hash = `#/papers?y=${fy}&r=${encodeURIComponent(fr)}`; };
-  $('#fr').onclick = e => { const b = e.target.closest('.chip'); if (!b) return; fr = b.dataset.v; location.hash = `#/papers?y=${fy}&r=${encodeURIComponent(fr)}`; };
+  $('#pfilters').onclick = e => {
+    const clearBtn = e.target.closest('#fclear');
+    if (clearBtn) {
+      fy = []; fr = [];
+      syncUrl(); drawFilters(); draw();
+      return;
+    }
+    const more = e.target.closest('.chip-more');
+    if (more) {
+      const g = more.dataset.expand;
+      expanded[g] = !expanded[g];
+      drawFilters();
+      return;
+    }
+    const b = e.target.closest('.chip');
+    if (!b) return;
+    if (b.dataset.g === 'y') fy = toggleFilterArr(fy, b.dataset.v, { numeric: true });
+    else if (b.dataset.g === 'r') fr = toggleFilterArr(fr, b.dataset.v);
+    syncUrl(); drawFilters(); draw();
+  };
+  drawFilters();
   draw();
 });
 
@@ -2964,15 +3057,16 @@ route(/^\/drill$/, async (v, m, q) => {
   const N = meta.total;
   const savedDrill = Store.prefs().drill || {};
   const st = {
-    m: q.get('m') || 'all',
-    t: q.get('t') || 'all',
-    k: q.get('k') || 'all',
-    y: savedDrill.y && savedDrill.y !== 'all' ? Number(savedDrill.y) : 'all',
-    r: savedDrill.r || 'all',
+    m: toFilterArr(q.get('m')),
+    t: toFilterArr(q.get('t')),
+    k: toFilterArr(q.get('k')),
+    y: q.has('y') ? toFilterArr(q.get('y'), { numeric: true }) : toFilterArr(savedDrill.y, { numeric: true }),
+    r: q.has('r') ? toFilterArr(q.get('r')) : toFilterArr(savedDrill.r),
     n: Number(savedDrill.n) || 20,
     dedupe: savedDrill.dedupe !== undefined ? !!savedDrill.dedupe : true,
     order: savedDrill.order === 'seq' ? 'seq' : 'rand',
   };
+  const expanded = { t: false, k: false, r: false };
   const uniqSet = new Set(bk.uniq);
 
   const qm = new Array(N), qt = new Array(N), qk = new Array(N), qy = new Array(N), qr = new Array(N);
@@ -2983,63 +3077,75 @@ route(/^\/drill$/, async (v, m, q) => {
   for (const [r, arr] of Object.entries(bk.region)) for (const l of arr) qr[l] = r;
 
   const years = meta.years.map(x => x.y).sort((a, b) => b - a);
+  const modItems = MODS.map(([c, n]) => ({ v: c, label: n, cnt: (meta.mods.find(x => x.c === c) || {}).q }));
+  const yearItems = years.map(y => ({ v: y, label: String(y) }));
+  const regionItems = meta.regions.map(r => ({ v: r.r, label: r.r }));
+
+  function visibleSubs() {
+    const mSet = new Set(st.m);
+    const list = meta.subs.filter(s => !mSet.size || mSet.has(s.m));
+    const map = new Map();
+    for (const s of list) map.set(s.t, (map.get(s.t) || 0) + s.n);
+    return [...map.entries()].map(([t, n]) => ({ v: t, label: t, cnt: n }));
+  }
+
+  function visibleKps() {
+    const mSet = new Set(st.m), tSet = new Set(st.t);
+    let list = meta.kps.filter(k => (!mSet.size || mSet.has(k.m)) && (!tSet.size || tSet.has(k.t)) && k.k !== k.t);
+    const map = new Map();
+    for (const k of list) map.set(k.k, (map.get(k.k) || 0) + k.n);
+    let items = [...map.entries()].map(([k, n]) => ({ v: k, label: k, cnt: n }));
+    if (!mSet.size) items = items.slice(0, 30);
+    for (const selK of st.k) {
+      if (!items.some(x => x.v === selK)) items.unshift({ v: selK, label: selK, cnt: 0 });
+    }
+    return items;
+  }
 
   function match() {
-    const pool = st.m === 'all' ? null : bk.mod[st.m];
+    const tSet = new Set(st.t), kSet = new Set(st.k), ySet = new Set(st.y), rSet = new Set(st.r);
     const out = [];
-    const push = l => out.push(l);
-    if (pool) {
-      for (const l of pool) {
-        if (qt[l] !== st.t && st.t !== 'all') continue;
-        if (qk[l] !== st.k && st.k !== 'all') continue;
-        if (qy[l] !== st.y && st.y !== 'all') continue;
-        if (qr[l] !== st.r && st.r !== 'all') continue;
-        if (st.dedupe && !uniqSet.has(l)) continue;
-        push(l);
+    const check = l => {
+      if (tSet.size && !tSet.has(qt[l])) return;
+      if (kSet.size && !kSet.has(qk[l])) return;
+      if (ySet.size && !ySet.has(qy[l])) return;
+      if (rSet.size && !rSet.has(qr[l])) return;
+      if (st.dedupe && !uniqSet.has(l)) return;
+      out.push(l);
+    };
+    if (st.m.length) {
+      for (const c of st.m) {
+        const pool = bk.mod[c];
+        if (!pool) continue;
+        for (const l of pool) check(l);
       }
     } else {
-      for (let l = 0; l < N; l++) {
-        if (st.t !== 'all' && qt[l] !== st.t) continue;
-        if (st.k !== 'all' && qk[l] !== st.k) continue;
-        if (st.y !== 'all' && qy[l] !== st.y) continue;
-        if (st.r !== 'all' && qr[l] !== st.r) continue;
-        if (st.dedupe && !uniqSet.has(l)) continue;
-        push(l);
-      }
+      for (let l = 0; l < N; l++) check(l);
     }
     return out;
   }
 
   const chip = (g, val, label, on, cnt) =>
-    `<button class="chip ${on ? 'on' : ''}" data-g="${g}" data-v="${esc(val)}">${label}${cnt != null ? `<span class="c">${fmt(cnt)}</span>` : ''}</button>`;
+    `<button type="button" class="chip ${on ? 'on' : ''}" data-g="${g}" data-v="${esc(val)}">${label}${cnt != null ? `<span class="c">${fmt(cnt)}</span>` : ''}</button>`;
 
   function drawFilters() {
-    const subs = meta.subs.filter(s => st.m === 'all' || s.m === st.m);
-    let kps = meta.kps.filter(k => (st.m === 'all' || k.m === st.m) && (st.t === 'all' || k.t === st.t) && k.k !== k.t);
-    if (st.k !== 'all' && !kps.some(k => k.k === st.k)) kps = [{ m: st.m, k: st.k, n: 0 }, ...kps];
-    if (st.m === 'all') kps = kps.slice(0, 30);
+    const subItems = visibleSubs();
+    const kpItems = visibleKps();
+    const bar = renderFilterBar([
+      { label: '模块', text: fmtMultiLabel(st.m, '模块', c => MNAME[c] || c) },
+      { label: '题型', text: fmtMultiLabel(st.t, '题型') },
+      { label: '考点', text: fmtMultiLabel(st.k, '考点') },
+      { label: '年份', text: fmtMultiLabel(st.y, '年') },
+      { label: '地区', text: fmtMultiLabel(st.r, '地') },
+    ]);
 
     $('#filters').innerHTML = `
-      <div class="frow"><label>模块</label><div class="chips">
-        ${chip('m', 'all', '全部', st.m === 'all')}
-        ${MODS.map(([c, n]) => chip('m', c, n, st.m === c, meta.mods.find(x => x.c === c).q)).join('')}
-      </div></div>
-      <div class="frow"><label>题型</label><div class="chips">
-        ${chip('t', 'all', '全部', st.t === 'all')}
-        ${subs.map(s => chip('t', s.t, esc(s.t), st.t === s.t, s.n)).join('')}
-      </div></div>
-      <div class="frow"><label>考点</label><div class="chips">
-        ${chip('k', 'all', '全部', st.k === 'all')}
-        ${kps.map(k => chip('k', k.k, esc(k.k), st.k === k.k, k.n)).join('')}
-      </div></div>
-      <div class="frow"><label>年份</label><div class="chips">
-        ${chip('y', 'all', '不限', st.y === 'all')}
-        ${years.map(y => chip('y', y, y, st.y === y)).join('')}
-      </div></div>
-      <div class="frow"><label>地区</label><div class="chips">
-        ${chip('r', 'all', '不限', st.r === 'all')}
-        ${meta.regions.map(r => chip('r', r.r, esc(r.r), st.r === r.r)).join('')}
-      </div></div>
+      ${bar}
+      <div class="frow">${filterLabel('模块', st.m.length)}${renderMultiChips('m', modItems, st.m)}</div>
+      <div class="frow">${filterLabel('题型', st.t.length)}${renderMultiChips('t', subItems, st.t, { limit: 12, expanded: expanded.t })}</div>
+      <div class="frow">${filterLabel('考点', st.k.length)}${renderMultiChips('k', kpItems, st.k, { limit: 12, expanded: expanded.k })}</div>
+      <div class="frow">${filterLabel('年份', st.y.length)}${renderMultiChips('y', yearItems, st.y, { allLabel: '全部' })}</div>
+      <div class="frow">${filterLabel('地区', st.r.length)}${renderMultiChips('r', regionItems, st.r, { allLabel: '全部', limit: 10, expanded: expanded.r })}</div>
       <div class="frow"><label>题量</label><div class="chips">
         ${[10, 20, 30, 50, 100].map(n => chip('n', n, n + ' 题', st.n === n)).join('')}
       </div></div>
@@ -3058,7 +3164,7 @@ route(/^\/drill$/, async (v, m, q) => {
 
   v.innerHTML = `
   <h1 class="pg">专项练习</h1>
-  <p class="sub">按「模块 → 题型 → 考点」三级筛选。提分效率最高的方式：把时间压在错得最多的那一类上。</p>
+  <p class="sub">按「模块 → 题型 → 考点」叠加年份与地区自由组合，所有筛选维度均支持多选（同维并集、跨维交集）。</p>
   <div class="card filters" id="filters"></div>
   ${judgeSeg()}
   <div class="card" style="padding:16px 20px;display:flex;align-items:center;gap:16px;flex-wrap:wrap">
@@ -3069,13 +3175,40 @@ route(/^\/drill$/, async (v, m, q) => {
   </div>`;
 
   $('#filters').onclick = e => {
+    const clearBtn = e.target.closest('#fclear');
+    if (clearBtn) {
+      st.m = []; st.t = []; st.k = []; st.y = []; st.r = [];
+      drawFilters(); drawCount();
+      return;
+    }
+    const more = e.target.closest('.chip-more');
+    if (more) {
+      const g = more.dataset.expand;
+      expanded[g] = !expanded[g];
+      drawFilters();
+      return;
+    }
     const b = e.target.closest('.chip'); if (!b) return;
     const g = b.dataset.g, val = b.dataset.v;
-    if (g === 'm') { st.m = val; st.t = 'all'; st.k = 'all'; }
-    else if (g === 't') { st.t = val; st.k = 'all'; }
-    else if (g === 'k') st.k = val;
-    else if (g === 'y') st.y = val === 'all' ? 'all' : Number(val);   // 题目年份是数字
-    else if (g === 'r') st.r = val;
+    if (g === 'm') {
+      st.m = toggleFilterArr(st.m, val);
+      if (!st.m.length) { st.t = []; st.k = []; }
+      else {
+        const validT = new Set(visibleSubs().map(x => x.v));
+        st.t = st.t.filter(x => validT.has(x));
+        const validK = new Set(visibleKps().map(x => x.v));
+        st.k = st.k.filter(x => validK.has(x));
+      }
+    } else if (g === 't') {
+      st.t = toggleFilterArr(st.t, val);
+      if (!st.t.length) st.k = [];
+      else {
+        const validK = new Set(visibleKps().map(x => x.v));
+        st.k = st.k.filter(x => validK.has(x));
+      }
+    } else if (g === 'k') st.k = toggleFilterArr(st.k, val);
+    else if (g === 'y') st.y = toggleFilterArr(st.y, val, { numeric: true });
+    else if (g === 'r') st.r = toggleFilterArr(st.r, val);
     else if (g === 'n') st.n = +val;
     else if (g === 'dedupe') st.dedupe = !st.dedupe;
     else if (g === 'order') st.order = st.order === 'rand' ? 'seq' : 'rand';
@@ -3086,12 +3219,18 @@ route(/^\/drill$/, async (v, m, q) => {
   bindJudgeSeg(v);
 
   $('#start').onclick = () => {
-    const filterSnap = { m: st.m, t: st.t, k: st.k, y: st.y, r: st.r, n: st.n, dedupe: st.dedupe, order: st.order };
+    const filterSnap = { m: st.m.slice(), t: st.t.slice(), k: st.k.slice(), y: st.y.slice(), r: st.r.slice(), n: st.n, dedupe: st.dedupe, order: st.order };
     Store.setPref('drill', { ...filterSnap, judge: judgePref() });
     let locs = match();
     if (st.order === 'rand') for (let i = locs.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [locs[i], locs[j]] = [locs[j], locs[i]]; }
     locs = locs.slice(0, st.n);
-    const name = [st.m === 'all' ? '全模块' : MNAME[st.m], st.t !== 'all' ? st.t : '', st.k !== 'all' ? st.k : ''].filter(Boolean).join(' · ');
+    const name = [
+      st.m.length ? fmtMultiLabel(st.m, '模块', c => MNAME[c] || c) : '全模块',
+      fmtMultiLabel(st.t, '题型'),
+      fmtMultiLabel(st.k, '考点'),
+      fmtMultiLabel(st.y, '年'),
+      fmtMultiLabel(st.r, '地'),
+    ].filter(Boolean).join(' · ');
     startRun('drill', '专项：' + name, locs, { mode: 'drill', filter: filterSnap, judge: judgePref() });
   };
 });
@@ -3118,18 +3257,37 @@ route(/^\/kp$/, async v => {
 });
 
 /* ---------------- 错题本 / 收藏 ---------------- */
-route(/^\/wrong$/, async v => {
-  const items = await getSavedQs('wrong');
-  const ids = items.map(x => x.id), w = Store.wrong();
+route(/^\/wrong$/, async (v, m, q) => {
+  const [items, pData] = await Promise.all([getSavedQs('wrong'), D.papers()]);
+  const P = pData.papers;
+  const enriched = items.map(x => {
+    const paper = P[x.q.p];
+    return {
+      ...x,
+      m: x.q.m,
+      y: paper ? paper.y : null,
+      r: paper ? paper.r : '',
+    };
+  });
+  const st = {
+    m: toFilterArr(q && q.get('m')),
+    reason: toFilterArr(q && q.get('reason')),
+    y: toFilterArr(q && q.get('y'), { numeric: true }),
+    r: toFilterArr(q && q.get('r')),
+  };
+  const expanded = { r: false };
+  const reasonOf = rec => (rec && rec.reason ? rec.reason : '未标记');
+
   v.innerHTML = `<h1 class="pg">错题本</h1>
-  <p class="sub">做错的题自动进来，连续做对 ${WRONG_CLEAR} 次才移出，中间做错就重新计。可点选错因标签方便 AI 复盘分析。当前 ${ids.length} 题。</p>
-  ${ids.length > 1 ? judgeSeg() : ''}
+  <p class="sub">做错的题自动进来，连续做对 ${WRONG_CLEAR} 次才移出，中间做错就重新计。可按模块、错因、年份、地区多选筛选。当前 ${enriched.length} 题。</p>
+  ${enriched.length ? '<div class="card filters" id="wfilters"></div>' : ''}
+  ${enriched.length > 1 ? judgeSeg() : ''}
   <div class="row" style="margin-bottom:16px">
-    <button class="btn primary" id="redo" ${ids.length ? '' : 'disabled'}>重做全部错题</button>
-    <button class="btn" id="clear" ${ids.length ? '' : 'disabled'}>清空</button>
+    <button class="btn primary" id="redo" ${enriched.length ? '' : 'disabled'}>重做全部错题</button>
+    <button class="btn" id="clear" ${enriched.length ? '' : 'disabled'}>清空</button>
   </div>
   <div id="list"></div>`;
-  $('#redo').onclick = () => startRun('drill', '错题重做', ids.map(id => w[id].loc).filter(x => x != null), { mode: 'wrong', judge: judgePref() });
+
   bindJudgeSeg(v);
   $('#clear').onclick = () => {
     if (!confirm('确定清空错题本？')) return;
@@ -3139,26 +3297,119 @@ route(/^\/wrong$/, async v => {
     Sync.touch();
     nav();
   };
-  if (!ids.length) { $('#list').innerHTML = '<div class="empty"><div class="big">○</div><p>还没有错题，去做几道题吧</p><a class="btn primary" href="#/drill">开始练习</a></div>'; return; }
+  if (!enriched.length) { $('#list').innerHTML = '<div class="empty"><div class="big">○</div><p>还没有错题，去做几道题吧</p><a class="btn primary" href="#/drill">开始练习</a></div>'; return; }
 
-  const qs = items.map(x => x.q);
-  $('#list').innerHTML = `<div class="rows">${qs.map((q, i) => {
-    const rec = w[ids[i]] || {};
-    return `<div class="qrow">
-    <div class="idx">${i + 1}</div>
-    <div class="txt-wrap">
-      <div class="txt">${q.s.replace(/\n/g, ' ')}</div>
-      <div class="reason-bar" data-qid="${q.id}">
-        <span class="rlbl">错因</span>
-        ${WRONG_REASONS.map(r => `<button type="button" class="rchip ${rec.reason === r ? 'on' : ''}" data-reason="${esc(r)}" data-qid="${q.id}">${esc(r)}</button>`).join('')}
+  const hasActiveFilter = () => !!(st.m.length || st.reason.length || st.y.length || st.r.length);
+
+  function filtered() {
+    const w = Store.wrong();
+    const mSet = new Set(st.m), rsSet = new Set(st.reason), ySet = new Set(st.y), rSet = new Set(st.r);
+    return enriched.filter(x => {
+      const rec = w[x.id] || x.rec || {};
+      if (mSet.size && !mSet.has(x.m)) return false;
+      if (rsSet.size && !rsSet.has(reasonOf(rec))) return false;
+      if (ySet.size && !ySet.has(x.y)) return false;
+      if (rSet.size && !rSet.has(x.r)) return false;
+      return true;
+    });
+  }
+
+  function drawFilters() {
+    const w = Store.wrong();
+    const mCnt = new Map(), rsCnt = new Map(), yCnt = new Map(), rCnt = new Map();
+    for (const x of enriched) {
+      const rec = w[x.id] || x.rec || {};
+      mCnt.set(x.m, (mCnt.get(x.m) || 0) + 1);
+      const rs = reasonOf(rec);
+      rsCnt.set(rs, (rsCnt.get(rs) || 0) + 1);
+      if (x.y != null) yCnt.set(x.y, (yCnt.get(x.y) || 0) + 1);
+      if (x.r) rCnt.set(x.r, (rCnt.get(x.r) || 0) + 1);
+    }
+    const modItems = MODS.filter(([c]) => mCnt.has(c)).map(([c, n]) => ({ v: c, label: n, cnt: mCnt.get(c) }));
+    const reasonOrder = [...WRONG_REASONS, '未标记'];
+    const reasonItems = reasonOrder.filter(r => rsCnt.has(r) || st.reason.includes(r)).map(r => ({ v: r, label: r, cnt: rsCnt.get(r) || 0 }));
+    const yearItems = [...yCnt.keys()].sort((a, b) => b - a).map(y => ({ v: y, label: String(y), cnt: yCnt.get(y) }));
+    const regionItems = [...rCnt.entries()].sort((a, b) => b[1] - a[1]).map(([r, c]) => ({ v: r, label: r, cnt: c }));
+
+    const bar = renderFilterBar([
+      { label: '模块', text: fmtMultiLabel(st.m, '模块', c => MNAME[c] || c) },
+      { label: '错因', text: fmtMultiLabel(st.reason, '项') },
+      { label: '年份', text: fmtMultiLabel(st.y, '年') },
+      { label: '地区', text: fmtMultiLabel(st.r, '地') },
+    ]);
+    $('#wfilters').innerHTML = `
+      ${bar}
+      ${modItems.length ? `<div class="frow">${filterLabel('模块', st.m.length)}${renderMultiChips('m', modItems, st.m)}</div>` : ''}
+      ${reasonItems.length ? `<div class="frow">${filterLabel('错因', st.reason.length)}${renderMultiChips('reason', reasonItems, st.reason)}</div>` : ''}
+      ${yearItems.length ? `<div class="frow">${filterLabel('年份', st.y.length)}${renderMultiChips('y', yearItems, st.y)}</div>` : ''}
+      ${regionItems.length ? `<div class="frow">${filterLabel('地区', st.r.length)}${renderMultiChips('r', regionItems, st.r, { limit: 10, expanded: expanded.r })}</div>` : ''}`;
+  }
+
+  function drawList() {
+    const w = Store.wrong();
+    const arr = filtered();
+    const active = hasActiveFilter();
+    $('#redo').disabled = !arr.length;
+    $('#redo').textContent = active ? `重做筛选错题（${arr.length} 题）` : `重做全部错题（${arr.length} 题）`;
+    if (!arr.length) {
+      $('#list').innerHTML = '<div class="empty"><div class="big">○</div><p>当前筛选下没有错题</p></div>';
+      return;
+    }
+    $('#list').innerHTML = `<div class="rows">${arr.map((x, i) => {
+      const q = x.q, rec = w[x.id] || x.rec || {};
+      const metaTag = [MNAME[q.m] || '', x.y ? `${x.y}` : '', x.r || ''].filter(Boolean).join(' · ');
+      return `<div class="qrow">
+      <div class="idx">${i + 1}</div>
+      <div class="txt-wrap">
+        <div class="txt">${q.s.replace(/\n/g, ' ')}</div>
+        <div class="reason-bar" data-qid="${q.id}">
+          <span class="rlbl">错因</span>
+          ${WRONG_REASONS.map(r => `<button type="button" class="rchip ${rec.reason === r ? 'on' : ''}" data-reason="${esc(r)}" data-qid="${q.id}">${esc(r)}</button>`).join('')}
+        </div>
       </div>
-    </div>
-    <div class="r"><span class="tag red">错 ${rec.n || 1} 次</span>${rec.streak ? `<span class="tag green">再对 ${WRONG_CLEAR - rec.streak} 次移出</span>` : ''}
-      <div class="row" style="gap:6px">
-        <button class="btn sm" data-do="${rec.loc}">重做</button>
-        <button class="btn sm ghost" data-del="${q.id}">移除</button>
-      </div></div></div>`;
-  }).join('')}</div>`;
+      <div class="r">${metaTag ? `<span class="tag">${esc(metaTag)}</span>` : ''}<span class="tag red">错 ${rec.n || 1} 次</span>${rec.streak ? `<span class="tag green">再对 ${WRONG_CLEAR - rec.streak} 次移出</span>` : ''}
+        <div class="row" style="gap:6px">
+          <button class="btn sm" data-do="${rec.loc}">重做</button>
+          <button class="btn sm ghost" data-del="${q.id}">移除</button>
+        </div></div></div>`;
+    }).join('')}</div>`;
+  }
+
+  $('#redo').onclick = () => {
+    const w = Store.wrong();
+    const arr = filtered();
+    const locs = arr.map(x => (w[x.id] || x.rec).loc).filter(x => x != null);
+    if (!locs.length) return;
+    const summary = [
+      fmtMultiLabel(st.m, '模块', c => MNAME[c] || c),
+      fmtMultiLabel(st.reason, '项'),
+      fmtMultiLabel(st.y, '年'),
+      fmtMultiLabel(st.r, '地'),
+    ].filter(Boolean).join(' · ');
+    startRun('drill', summary ? `错题重做 · ${summary}` : '错题重做', locs, { mode: 'wrong', judge: judgePref() });
+  };
+
+  $('#wfilters').onclick = e => {
+    if (e.target.closest('#fclear')) {
+      st.m = []; st.reason = []; st.y = []; st.r = [];
+      drawFilters(); drawList();
+      return;
+    }
+    const more = e.target.closest('.chip-more');
+    if (more) {
+      expanded[more.dataset.expand] = !expanded[more.dataset.expand];
+      drawFilters();
+      return;
+    }
+    const b = e.target.closest('.chip'); if (!b) return;
+    const g = b.dataset.g, val = b.dataset.v;
+    if (g === 'm') st.m = toggleFilterArr(st.m, val);
+    else if (g === 'reason') st.reason = toggleFilterArr(st.reason, val);
+    else if (g === 'y') st.y = toggleFilterArr(st.y, val, { numeric: true });
+    else if (g === 'r') st.r = toggleFilterArr(st.r, val);
+    drawFilters(); drawList();
+  };
+
   $('#list').onclick = e => {
     const b = e.target.closest('button'); if (!b) return;
     if (b.dataset.reason && b.dataset.qid) {
@@ -3166,9 +3417,8 @@ route(/^\/wrong$/, async v => {
       const cur = (Store.wrong()[qid] || {}).reason || '';
       const next = cur === b.dataset.reason ? '' : b.dataset.reason;
       Store.setWrongReason(qid, next);
-      const bar = b.closest('.reason-bar');
-      if (bar) $$('.rchip', bar).forEach(el => el.classList.toggle('on', el.dataset.reason === next));
       toast(next ? `已标记错因：${next}` : '已取消错因标签');
+      drawFilters(); drawList();
       return;
     }
     if (b.dataset.do != null) startRun('drill', '错题重做', [+b.dataset.do], { mode: 'wrong' });
@@ -3181,19 +3431,121 @@ route(/^\/wrong$/, async v => {
       nav();
     }
   };
+
+  drawFilters();
+  drawList();
 });
 
-route(/^\/star$/, async v => {
-  const items = await getSavedQs('star');
-  const ids = items.map(x => x.id), s = Store.star();
-  v.innerHTML = `<h1 class="pg">收藏</h1><p class="sub">共 ${ids.length} 题。做题时点「收藏」即可加入。</p><div id="list"></div>`;
-  if (!ids.length) { $('#list').innerHTML = '<div class="empty"><div class="big">○</div><p>还没有收藏的题</p></div>'; return; }
-  const qs = items.map(x => x.q);
-  $('#list').innerHTML = `<div class="rows">${qs.map((q, i) => `<div class="qrow">
-    <div class="idx">${i + 1}</div><div class="txt">${q.s.replace(/\n/g, ' ')}</div>
-    <div class="r"><span class="tag">${MNAME[q.m]} · ${esc(q.t)}</span>
-      <div class="row" style="gap:6px"><button class="btn sm" data-do="${s[ids[i]].loc}">重做</button>
-      <button class="btn sm ghost" data-del="${q.id}">移除</button></div></div></div>`).join('')}</div>`;
+route(/^\/star$/, async (v, m, q) => {
+  const [items, pData] = await Promise.all([getSavedQs('star'), D.papers()]);
+  const P = pData.papers;
+  const enriched = items.map(x => {
+    const paper = P[x.q.p];
+    return {
+      ...x,
+      m: x.q.m,
+      y: paper ? paper.y : null,
+      r: paper ? paper.r : '',
+    };
+  });
+  const st = {
+    m: toFilterArr(q && q.get('m')),
+    y: toFilterArr(q && q.get('y'), { numeric: true }),
+    r: toFilterArr(q && q.get('r')),
+  };
+  const expanded = { r: false };
+
+  v.innerHTML = `<h1 class="pg">收藏</h1>
+  <p class="sub">共 ${enriched.length} 题。做题时点「收藏」即可加入，支持按模块、年份、地区多选筛选。</p>
+  ${enriched.length ? '<div class="card filters" id="sfilters"></div>' : ''}
+  ${enriched.length ? '<div class="row" style="margin-bottom:16px"><button class="btn primary" id="redoStar">重做全部收藏</button></div>' : ''}
+  <div id="list"></div>`;
+  if (!enriched.length) { $('#list').innerHTML = '<div class="empty"><div class="big">○</div><p>还没有收藏的题</p></div>'; return; }
+
+  const hasActiveFilter = () => !!(st.m.length || st.y.length || st.r.length);
+
+  function filtered() {
+    const mSet = new Set(st.m), ySet = new Set(st.y), rSet = new Set(st.r);
+    return enriched.filter(x => (!mSet.size || mSet.has(x.m)) && (!ySet.size || ySet.has(x.y)) && (!rSet.size || rSet.has(x.r)));
+  }
+
+  function drawFilters() {
+    const mCnt = new Map(), yCnt = new Map(), rCnt = new Map();
+    for (const x of enriched) {
+      mCnt.set(x.m, (mCnt.get(x.m) || 0) + 1);
+      if (x.y != null) yCnt.set(x.y, (yCnt.get(x.y) || 0) + 1);
+      if (x.r) rCnt.set(x.r, (rCnt.get(x.r) || 0) + 1);
+    }
+    const modItems = MODS.filter(([c]) => mCnt.has(c)).map(([c, n]) => ({ v: c, label: n, cnt: mCnt.get(c) }));
+    const yearItems = [...yCnt.keys()].sort((a, b) => b - a).map(y => ({ v: y, label: String(y), cnt: yCnt.get(y) }));
+    const regionItems = [...rCnt.entries()].sort((a, b) => b[1] - a[1]).map(([r, c]) => ({ v: r, label: r, cnt: c }));
+
+    const bar = renderFilterBar([
+      { label: '模块', text: fmtMultiLabel(st.m, '模块', c => MNAME[c] || c) },
+      { label: '年份', text: fmtMultiLabel(st.y, '年') },
+      { label: '地区', text: fmtMultiLabel(st.r, '地') },
+    ]);
+    $('#sfilters').innerHTML = `
+      ${bar}
+      ${modItems.length ? `<div class="frow">${filterLabel('模块', st.m.length)}${renderMultiChips('m', modItems, st.m)}</div>` : ''}
+      ${yearItems.length ? `<div class="frow">${filterLabel('年份', st.y.length)}${renderMultiChips('y', yearItems, st.y)}</div>` : ''}
+      ${regionItems.length ? `<div class="frow">${filterLabel('地区', st.r.length)}${renderMultiChips('r', regionItems, st.r, { limit: 10, expanded: expanded.r })}</div>` : ''}`;
+  }
+
+  function drawList() {
+    const s = Store.star();
+    const arr = filtered();
+    const active = hasActiveFilter();
+    $('#redoStar').disabled = !arr.length;
+    $('#redoStar').textContent = active ? `重做筛选收藏（${arr.length} 题）` : `重做全部收藏（${arr.length} 题）`;
+    if (!arr.length) {
+      $('#list').innerHTML = '<div class="empty"><div class="big">○</div><p>当前筛选下没有收藏题目</p></div>';
+      return;
+    }
+    $('#list').innerHTML = `<div class="rows">${arr.map((x, i) => {
+      const q = x.q, rec = s[x.id] || x.rec;
+      const metaTag = [MNAME[q.m] || '', q.t || '', x.y ? `${x.y}` : '', x.r || ''].filter(Boolean).join(' · ');
+      return `<div class="qrow">
+      <div class="idx">${i + 1}</div><div class="txt">${q.s.replace(/\n/g, ' ')}</div>
+      <div class="r"><span class="tag">${esc(metaTag)}</span>
+        <div class="row" style="gap:6px"><button class="btn sm" data-do="${rec.loc}">重做</button>
+        <button class="btn sm ghost" data-del="${q.id}">移除</button></div></div></div>`;
+    }).join('')}</div>`;
+  }
+
+  $('#redoStar').onclick = () => {
+    const s = Store.star();
+    const arr = filtered();
+    const locs = arr.map(x => (s[x.id] || x.rec).loc).filter(x => x != null);
+    if (!locs.length) return;
+    const summary = [
+      fmtMultiLabel(st.m, '模块', c => MNAME[c] || c),
+      fmtMultiLabel(st.y, '年'),
+      fmtMultiLabel(st.r, '地'),
+    ].filter(Boolean).join(' · ');
+    startRun('drill', summary ? `收藏重做 · ${summary}` : '收藏重做', locs, { mode: 'star', judge: judgePref() });
+  };
+
+  $('#sfilters').onclick = e => {
+    if (e.target.closest('#fclear')) {
+      st.m = []; st.y = []; st.r = [];
+      drawFilters(); drawList();
+      return;
+    }
+    const more = e.target.closest('.chip-more');
+    if (more) {
+      expanded[more.dataset.expand] = !expanded[more.dataset.expand];
+      drawFilters();
+      return;
+    }
+    const b = e.target.closest('.chip'); if (!b) return;
+    const g = b.dataset.g, val = b.dataset.v;
+    if (g === 'm') st.m = toggleFilterArr(st.m, val);
+    else if (g === 'y') st.y = toggleFilterArr(st.y, val, { numeric: true });
+    else if (g === 'r') st.r = toggleFilterArr(st.r, val);
+    drawFilters(); drawList();
+  };
+
   $('#list').onclick = e => {
     const b = e.target.closest('button'); if (!b) return;
     if (b.dataset.do != null) startRun('drill', '收藏重做', [+b.dataset.do], { mode: 'star' });
@@ -3206,6 +3558,9 @@ route(/^\/star$/, async v => {
       nav();
     }
   };
+
+  drawFilters();
+  drawList();
 });
 
 /* ---------------- 我的 / 账号 ---------------- */

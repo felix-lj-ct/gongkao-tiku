@@ -771,6 +771,152 @@ await test('B17 iPad 1024×768 / 1024×670 / 1180×820 一屏看全题干与全�
   assert.deepEqual(p2.errors, []);
 });
 
+await test('B18 全站多选筛选：专项/套卷/错题本/收藏夹并集交集、旧偏好兼容与多视口无溢出', async () => {
+  const num = async p => Number((await p.textContent('#cnt')).replace(/[^\d]/g, ''));
+
+  // 1) 专项练习：多地区并集 + 多年份交集 + 标题截断 + 「全部」/「清空筛选」
+  const p = await open(PAD_H);
+  await go(p, '#/drill');
+  const totalAll = await num(p);
+
+  await click(p, '.chip[data-g="r"][data-v="北京"]');
+  const nBj = await num(p);
+  assert.ok(nBj > 0 && nBj < totalAll, '单选北京应有题');
+
+  await click(p, '.chip[data-g="r"][data-v="山东"]');
+  const nBjSd = await num(p);
+  assert.ok(nBjSd > nBj, `北京+山东并集(${nBjSd})应大于单选北京(${nBj})`);
+  assert.doesNotMatch(await p.getAttribute('.chip[data-g="r"][data-v="all"]', 'class'), /\bon\b/, '选中具体项时「全部」不高亮');
+
+  // 叠加多年份交集：(北京 OR 山东) AND (2025 OR 2024)
+  await click(p, '.chip[data-g="y"][data-v="2025"]');
+  await click(p, '.chip[data-g="y"][data-v="2024"]');
+  const nCross = await num(p);
+  assert.ok(nCross > 0 && nCross < nBjSd, `跨维交集(${nCross})应小于不限年份(${nBjSd})`);
+
+  // 点击开始练习：校验抽题范围和标题
+  await click(p, '#start');
+  await p.waitForSelector('.opt');
+  const checkDrill = await run(p, `(async()=>{
+    const b = await D.buckets();
+    const yOk = new Set([...(b.year['2025']||[]), ...(b.year['2024']||[])]);
+    const rOk = new Set([...(b.region['北京']||[]), ...(b.region['山东']||[])]);
+    return {
+      title: RUN.title,
+      count: RUN.locs.length,
+      allMatch: RUN.locs.length > 0 && RUN.locs.every(l => yOk.has(l) && rOk.has(l)),
+    };
+  })()`);
+  assert.equal(checkDrill.allMatch, true, '专项抽题必须全部满足 (北京 OR 山东) AND (2025 OR 2024)');
+  assert.match(checkDrill.title, /2025、2024/, '标题应包含所选多年份');
+  assert.match(checkDrill.title, /北京、山东/, '标题应包含所选多地区');
+
+  // 再次进入专项，应记住多选偏好，且加选第3地后标题截断为「等3地」
+  await go(p, '#/drill');
+  assert.match(await p.getAttribute('.chip[data-g="r"][data-v="北京"]', 'class'), /\bon\b/);
+  assert.match(await p.getAttribute('.chip[data-g="r"][data-v="山东"]', 'class'), /\bon\b/);
+  assert.match(await p.getAttribute('.chip[data-g="y"][data-v="2025"]', 'class'), /\bon\b/);
+  assert.match(await p.getAttribute('.chip[data-g="y"][data-v="2024"]', 'class'), /\bon\b/);
+  await click(p, '.chip[data-g="r"][data-v="江苏"]');
+  await click(p, '#start');
+  await p.waitForSelector('.opt');
+  assert.match(await run(p, 'RUN.title'), /等3地/, '超过2个地区时标题应简洁截断为等3地');
+
+  // 回到专项：点「全部」清空年份、逐个取消地区自动回「全部」、点「清空筛选」
+  await go(p, '#/drill');
+  await click(p, '.chip[data-g="y"][data-v="all"]');
+  assert.match(await p.getAttribute('.chip[data-g="y"][data-v="all"]', 'class'), /\bon\b/, '点全部应清空年份');
+  await click(p, '.chip[data-g="r"][data-v="北京"]');
+  await click(p, '.chip[data-g="r"][data-v="山东"]');
+  await click(p, '.chip[data-g="r"][data-v="江苏"]');
+  assert.match(await p.getAttribute('.chip[data-g="r"][data-v="all"]', 'class'), /\bon\b/, '全部取消后应自动回到全部');
+  await click(p, '.chip[data-g="m"][data-v="03"]');
+  await click(p, '.chip[data-g="m"][data-v="05"]');
+  assert.ok(await p.locator('#fclear').isVisible(), '有筛选条件时应显示清空筛选按钮');
+  await click(p, '#fclear');
+  assert.equal(await num(p), totalAll, '清空筛选后题数应恢复全量');
+
+  // 2) 旧版 prefs.drill 单值格式向后兼容
+  const pLegacy = await open(PAD_H, {
+    seed: { 'xc.prefs': { drill: { y: 2025, r: '北京', n: 20, dedupe: true, order: 'rand', ts: 1 } } },
+  });
+  await go(pLegacy, '#/drill');
+  assert.match(await pLegacy.getAttribute('.chip[data-g="y"][data-v="2025"]', 'class'), /\bon\b/, '旧版单值年份应兼容');
+  assert.match(await pLegacy.getAttribute('.chip[data-g="r"][data-v="北京"]', 'class'), /\bon\b/, '旧版单值地区应兼容');
+  assert.deepEqual(pLegacy.errors, []);
+
+  // 3) 套卷列表多选 + URL hash 多值/旧单值兼容
+  await go(p, '#/papers');
+  await click(p, '#fr .chip[data-v="北京"]');
+  const pBj = await p.locator('.pitem').count();
+  await click(p, '#fr .chip[data-v="山东"]');
+  const pBjSd = await p.locator('.pitem').count();
+  assert.ok(pBjSd > pBj, `套卷北京+山东(${pBjSd})应多于单选北京(${pBj})`);
+  await click(p, '#fy .chip[data-v="2025"]');
+  await click(p, '#fy .chip[data-v="2024"]');
+  const pCross = await p.locator('.pitem').count();
+  const paperCheck = await run(p, `(async()=>{
+    const P = (await D.papers()).papers;
+    return P.filter(x => (x.y===2025||x.y===2024) && (x.r==='北京'||x.r==='山东')).length;
+  })()`);
+  assert.equal(pCross, paperCheck, '套卷多选结果数量应与交并集计算一致');
+  await go(p, '#/papers?y=2025,2024&r=%E5%8C%97%E4%BA%AC,%E5%B1%B1%E4%B8%9C');
+  assert.equal(await p.locator('.pitem').count(), paperCheck, 'URL 多值 hash 应正确回显');
+  await go(p, '#/papers?y=2025&r=%E5%8C%97%E4%BA%AC');
+  assert.match(await p.getAttribute('#fy .chip[data-v="2025"]', 'class'), /\bon\b/, 'URL 旧单值 hash 应兼容');
+  assert.match(await p.getAttribute('#fr .chip[data-v="北京"]', 'class'), /\bon\b/, 'URL 旧单值地区应兼容');
+
+  // 4) 错题本 & 收藏夹多选筛选
+  const seedData = await run(p, `(async()=>{
+    const P = (await D.papers()).papers;
+    const picks = [];
+    for (const r of ['北京', '山东', '江苏']) {
+      const paper = P.find(x => x.r === r && x.m['03'] && x.m['05']);
+      if (paper) picks.push([paper.m['03'][0], '审题马虎'], [paper.m['05'][0], '知识点盲区']);
+    }
+    const qs = await getQs(picks.map(x => x[0]));
+    const wrong = {}, star = {};
+    qs.forEach((q, i) => {
+      wrong[q.id] = { id: q.id, loc: picks[i][0], m: q.m, n: 1, t: 1000 + i, reason: picks[i][1] };
+      star[q.id] = { id: q.id, loc: picks[i][0], m: q.m, t: 1000 + i };
+    });
+    return { 'xc.wrong': wrong, 'xc.star': star };
+  })()`);
+  const pSaved = await open(PAD_H, { seed: seedData });
+  await go(pSaved, '#/wrong');
+  assert.equal(await pSaved.locator('.qrow').count(), 6);
+  await click(pSaved, '#wfilters .chip[data-g="r"][data-v="北京"]');
+  await click(pSaved, '#wfilters .chip[data-g="r"][data-v="山东"]');
+  assert.equal(await pSaved.locator('.qrow').count(), 4, '错题本北京+山东并集应为 4 题');
+  await click(pSaved, '#wfilters .chip[data-g="reason"][data-v="审题马虎"]');
+  assert.equal(await pSaved.locator('.qrow').count(), 2, '错题本叠加错因交集应为 2 题');
+  assert.match(await pSaved.textContent('#redo'), /重做筛选错题（2 题）/);
+  await click(pSaved, '#redo');
+  await pSaved.waitForSelector('.opt');
+  assert.equal(await run(pSaved, 'RUN.locs.length'), 2, '重做筛选错题应只抽筛选后的 2 题');
+
+  await go(pSaved, '#/star');
+  assert.equal(await pSaved.locator('.qrow').count(), 6);
+  await click(pSaved, '#sfilters .chip[data-g="r"][data-v="北京"]');
+  await click(pSaved, '#sfilters .chip[data-g="r"][data-v="江苏"]');
+  assert.equal(await pSaved.locator('.qrow').count(), 4, '收藏夹北京+江苏并集应为 4 题');
+  await click(pSaved, '#sfilters .chip[data-g="m"][data-v="03"]');
+  assert.equal(await pSaved.locator('.qrow').count(), 2, '收藏夹叠加模块交集应为 2 题');
+  assert.deepEqual(pSaved.errors, []);
+
+  // 5) 多视口无横向溢出校验
+  for (const vp of [PHONE, { width: 768, height: 1024 }, { width: 1024, height: 768 }, PAD_H]) {
+    const pv = await open(vp, { seed: seedData });
+    for (const h of ['#/drill', '#/papers', '#/wrong', '#/star']) {
+      await go(pv, h);
+      const ov = await pv.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1);
+      assert.equal(ov, false, `视口 ${vp.width}×${vp.height} 页面 ${h} 不应横向溢出`);
+    }
+    assert.deepEqual(pv.errors, []);
+  }
+  assert.deepEqual(p.errors, []);
+});
+
 console.log(`\n${passed} 通过，${failed} 失败；api.github.com 请求 ${ghCalls} 次`);
 await browser.close();
 process.exit(failed || ghCalls ? 1 : 0);
